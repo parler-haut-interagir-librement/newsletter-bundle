@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Phil\NewsletterBundle;
 
 use Override;
+use Phil\NewsletterBundle\Application\Handler\NewsletterSchedule;
 use Phil\NewsletterBundle\Domain\ValueObject\Site;
 use Phil\NewsletterBundle\Infrastructure\DependencyInjection\NewsletterServices;
 use Symfony\Component\Config\Definition\Builder\ArrayNodeDefinition;
@@ -92,6 +93,7 @@ final class PhilNewsletterBundle extends AbstractBundle
                 ->end()
                 ->arrayNode('bounces')
                     ->addDefaultsIfNotSet()
+                    ->fixXmlConfig('remote_event_consumer')
                     ->children()
                         ->integerNode('soft_threshold')->info('Soft bounces after which an address counts as bounced.')->defaultValue(3)->min(1)->end()
                         ->arrayNode('verp')
@@ -115,7 +117,11 @@ final class PhilNewsletterBundle extends AbstractBundle
                                 ->booleanNode('delete')->defaultFalse()->end()
                             ->end()
                         ->end()
-                        ->scalarNode('remote_event_consumer')->info('The name of the webhook route of the mail provider whose events the bundle consumes.')->defaultNull()->end()
+                        ->arrayNode('remote_event_consumers')
+                            ->info('The names of the webhook routes, under framework.webhook.routing, of the mail providers whose events the bundle consumes; one name alone is accepted, here or as remote_event_consumer.')
+                            ->beforeNormalization()->castToArray()->end()
+                            ->scalarPrototype()->cannotBeEmpty()->end()
+                        ->end()
                     ->end()
                 ->end()
                 ->scalarNode('rate_limiter_storage')->info('The cache pool the pace of sending and the limits of the subscription form are counted in, shared by the workers.')->defaultValue('cache.rate_limiter')->end()
@@ -169,6 +175,12 @@ final class PhilNewsletterBundle extends AbstractBundle
     #[Override]
     public function prependExtension(ContainerConfigurator $container, ContainerBuilder $builder): void
     {
+        // A stateful schedule that sends only the last missed run after a stop; the application's own
+        // `scheduler.schedules` passes over these defaults.
+        if ($builder->hasExtension('scheduler')) {
+            $builder->prependExtensionConfig('scheduler', ['schedules' => [NewsletterSchedule::NAME => ['stateful' => true, 'process_only_last_missed_run' => true]]]);
+        }
+
         if ($builder->hasExtension('asset_mapper')) {
             $container->extension('asset_mapper', ['paths' => [self::ASSETS_DIR.'/src' => '@phil/newsletter-bundle']]);
         }

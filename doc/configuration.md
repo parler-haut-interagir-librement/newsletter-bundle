@@ -29,7 +29,7 @@ phil_newsletter:
         soft_threshold: 3
         verp: { local_part: bounces, domain: 'example.com', separator: '+' }
         imap: { host: 'imap.example.com', port: 993, user: 'bounces@example.com', password: '%env(BOUNCES_PASSWORD)%', folder: INBOX, delete: false }
-        remote_event_consumer: mail_provider
+        remote_event_consumers: [mail_provider]
     rate_limiter_storage: cache.rate_limiter
     subscription:
         rate_limit:             # "rate_limit: false" turns the limits off
@@ -64,7 +64,7 @@ phil_newsletter:
 | `bounces.soft_threshold` | `3` | Soft bounces in a row after which an address counts as bounced. |
 | `bounces.verp` | off | The signed return path of each message, so that a bounce names its delivery. |
 | `bounces.imap` | off | The bounce mailbox, read over implicit TLS (port 993, RFC 8314; no STARTTLS) every five minutes. |
-| `bounces.remote_event_consumer` | `null` | The webhook route name of the mail provider whose events the bundle consumes. |
+| `bounces.remote_event_consumers` | `[]` | The webhook route names of the mail providers whose events the bundle consumes; one name alone is accepted, here or as `remote_event_consumer`. See [Providers' webhooks](bounces.md#providers-webhooks). |
 | `rate_limiter_storage` | `cache.rate_limiter` | The cache pool the pace and the limits of the subscription form are counted in; shared by every worker and web server. |
 | `subscription.rate_limit.enabled` | `true` | Limits the public subscription form and the confirmations of a double opt-in; `rate_limit: false` turns the limits off. See [The limits of the form](subscriptions.md#the-limits-of-the-form). |
 | `subscription.rate_limit.per_ip.limit`, `.interval` | `10`, `1 hour` | Subscriptions per client address, or IPv6 /64 network, in each interval. |
@@ -93,3 +93,30 @@ Each profile:
 | `daily_cap` | `null` | The messages sent at most in a day. |
 | `rate` | `120` | Messages per minute to one recipient domain. |
 | `domain_rates` | none | Messages per minute to the domains named. |
+
+## The provider's ceiling
+
+The pace of a profile, `rate` and `domain_rates`, spares the reputation of the sender with each recipient domain, and
+`daily_cap` bounds one profile. Neither sees the other senders of the same provider account: the notifications, the
+receipts or the account emails of the application go out through the same Mailer transport. The ceiling of that
+account belongs on the transport itself, with the `rate_limiter` key of a Mailer transport, which names a limiter of
+`framework.rate_limiter` and is shared by every package that sends through it:
+
+```yaml
+framework:
+    rate_limiter:
+        mail_provider:
+            policy: sliding_window
+            limit: 600
+            interval: '1 minute'
+    mailer:
+        transports:
+            newsletter:
+                dsn: '%env(NEWSLETTER_MAILER_DSN)%'
+                rate_limiter: mail_provider
+```
+
+The two complement each other: the profile paces each domain, the transport keeps the whole account under its
+provider's limit. A message the transport's limiter refuses is sent again once that limiter allows it; it is neither a
+failure of its delivery nor one the circuit breaker counts. A confirmation of a double opt-in is retried by Messenger
+after the limiter's delay, whatever the retry strategy of its transport.

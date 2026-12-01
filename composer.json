@@ -53,11 +53,12 @@
         "twig/twig": "^3.31.1"
     },
     "require-dev": {
+        "ext-intl": "*",
         "doctrine/doctrine-bundle": "^3.4",
         "doctrine/orm": "^3.8",
         "phil/automations": "^0.1@dev",
-        "phil/privacy-bundle": "^0.3@dev",
-        "phil/standard-webhooks-bundle": "^0.2@dev",
+        "phil/privacy-bundle": "^0.4@dev",
+        "phil/standard-webhooks-bundle": "^0.4@dev",
         "phpunit/phpunit": "^13.4",
         "symfony/browser-kit": "^8.2",
         "symfony/cache": "^8.2",
@@ -75,6 +76,7 @@
         "symfony/yaml": "^8.2"
     },
     "suggest": {
+        "ext-intl": "For the labels that follow a count, ICU messages that the translator formats with it",
         "doctrine/orm": "To add the newsletter's tables to the schema the ORM generates, with NewsletterSchemaListener",
         "phil/automations": "To offer the triggers and the send and list actions of the newsletter to automations",
         "phil/privacy-bundle": "To answer access and erasure requests for the newsletter's subscribers",
@@ -96,7 +98,7 @@
     },
     "extra": {
         "branch-alias": {
-            "dev-main": "0.4.x-dev"
+            "dev-main": "0.5.x-dev"
         }
     }
 }

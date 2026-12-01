@@ -105,6 +105,68 @@ personal information in its Messenger transport and in its failure transport: it
 failure transport — `messenger:failed:show` to look, `messenger:failed:remove` to purge — and a word in its privacy
 policy.
 
+### Running the workers
+
+A campaign queues one `SendDelivery` per recipient, and a subscriber who has signed up waits for `SendConfirmation`.
+Give the confirmations a transport of their own, so that a campaign of fifty thousand deliveries never holds back the
+email a subscriber is waiting for:
+
+```yaml
+# config/packages/messenger.yaml
+framework:
+    messenger:
+        transports:
+            newsletter: '%env(MESSENGER_TRANSPORT_DSN)%'
+            newsletter_confirmation: '%env(NEWSLETTER_CONFIRMATION_TRANSPORT_DSN)%'
+        routing:
+            'Phil\NewsletterBundle\Application\Message\SendConfirmation': newsletter_confirmation
+            # the other messages stay on newsletter
+```
+
+```sh
+php bin/console messenger:consume newsletter_confirmation --time-limit=3600
+php bin/console messenger:consume newsletter scheduler_newsletter --time-limit=3600
+```
+
+`NEWSLETTER_CONFIRMATION_TRANSPORT_DSN` names another queue of the same server, such as
+`doctrine://default?queue_name=newsletter_confirmation`, or a server of its own.
+
+To send a campaign faster, run several workers on `newsletter` rather than `messenger:consume --concurrency`: a
+delivery is short work, one email handed to the mailer's transport, and with messages that short, the parent process
+of `--concurrency`, which takes each message from the transport and hands it to a child, becomes the slowest step. The
+pace of `SendThrottle` holds across workers, since it counts in the pool of `rate_limiter_storage`, which every worker
+shares.
+The added workers consume `newsletter` alone; one worker keeps `scheduler_newsletter`, so that each tick of the
+schedule is handled once.
+
+A worker checks `--time-limit` between messages and never stops one under way: set it longer than the slowest handler,
+so that a worker does not restart after nearly every message.
+
+### The state of the schedule
+
+The bundle prepends `stateful: true` and `process_only_last_missed_run: true` to `scheduler.schedules.newsletter`. The
+schedule keeps its last run in the pool `cache.scheduler`, built on `cache.app`, so that a worker that restarts resumes
+where the last one stopped, and, when the service `lock.factory` exists, it runs under the lock `scheduler_newsletter`,
+in one worker at a time. After a stop, the ticks missed meanwhile make one of each message: a tick starts every campaign
+due and reads the whole bounce mailbox when it runs.
+
+The application's own options pass over these ones, for instance:
+
+```yaml
+# config/packages/scheduler.yaml
+scheduler:
+    schedules:
+        newsletter:
+            cache_pool: cache.shared        # a pool every host reads
+            lock_factory: app.lock_factory  # a lock store every host shares
+```
+
+`stateful: false`, without a `lock_factory`, drops both the state and the lock. `cache.app` keeps its items on the file
+system by default, and `lock.factory` takes the store the application gives the Lock component, such as `LOCK_DSN` in
+Symfony's recipe: when the workers of the schedule run on several hosts, give them a pool and a lock store they share,
+such as Redis or a database, or each host keeps a state and a lock of its own. A lock only keeps two workers from
+sending the same run: a message Messenger delivers again after a failure still reaches the handler a second time.
+
 ## The Markdown editor
 
 With AssetMapper, the bundle adds its Stimulus controller under `@phil/newsletter-bundle`; enable it in

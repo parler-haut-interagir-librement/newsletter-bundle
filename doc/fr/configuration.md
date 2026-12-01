@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=8e7d44cb04ea30f34effbd8517f54e71f10b98330977ebc583a2ae9e00f6b976 -->
+<!-- phil-dev source-sha256=c7278d4320bb696dd4ec448b4f3ee71cbb206ad2ff4cc2373c27e1eba2f9afcc -->
 # Configuration
 
 La configuration du bundle se trouve sous `phil_newsletter` :
@@ -30,7 +30,7 @@ phil_newsletter:
         soft_threshold: 3
         verp: { local_part: bounces, domain: 'example.com', separator: '+' }
         imap: { host: 'imap.example.com', port: 993, user: 'bounces@example.com', password: '%env(BOUNCES_PASSWORD)%', folder: INBOX, delete: false }
-        remote_event_consumer: mail_provider
+        remote_event_consumers: [mail_provider]
     rate_limiter_storage: cache.rate_limiter
     subscription:
         rate_limit:             # "rate_limit: false" turns the limits off
@@ -65,7 +65,7 @@ phil_newsletter:
 | `bounces.soft_threshold` | `3` | Le nombre de rebonds souples d'affilée après lequel une adresse compte comme ayant rebondi. |
 | `bounces.verp` | désactivé | Le chemin de retour signé de chaque message, pour qu'un rebond nomme son envoi. |
 | `bounces.imap` | désactivé | La boîte des rebonds, lue en TLS implicite (port 993, RFC 8314 ; pas de STARTTLS) toutes les cinq minutes. |
-| `bounces.remote_event_consumer` | `null` | Le nom de route du webhook du fournisseur de courriel dont le bundle consomme les événements. |
+| `bounces.remote_event_consumers` | `[]` | Les noms de route des webhooks des fournisseurs de courriel dont le bundle consomme les événements ; un nom seul est accepté, ici ou sous `remote_event_consumer`. Voir [Les webhooks des fournisseurs](bounces.md#les-webhooks-des-fournisseurs). |
 | `rate_limiter_storage` | `cache.rate_limiter` | Le groupe de cache où le rythme et les limites du formulaire d'abonnement sont comptés ; partagé par chaque *worker* et chaque serveur Web. |
 | `subscription.rate_limit.enabled` | `true` | Limite le formulaire d'abonnement public et les confirmations d'une double confirmation ; `rate_limit: false` désactive les limites. Voir [Les limites du formulaire](subscriptions.md#les-limites-du-formulaire). |
 | `subscription.rate_limit.per_ip.limit`, `.interval` | `10`, `1 hour` | Les abonnements par adresse de client, ou par réseau IPv6 /64, dans chaque intervalle. |
@@ -94,3 +94,30 @@ Chaque profil :
 | `daily_cap` | `null` | Le plus grand nombre de messages envoyés en une journée. |
 | `rate` | `120` | Messages par minute vers un domaine de destinataire. |
 | `domain_rates` | aucun | Messages par minute vers les domaines nommés. |
+
+## Le plafond du fournisseur
+
+Le rythme d'un profil, `rate` et `domain_rates`, ménage la réputation de l'expéditeur auprès de chaque domaine de
+destinataire, et `daily_cap` borne un profil. Ni l'un ni l'autre ne voit les autres expéditeurs du même compte chez le
+fournisseur : les notifications, les reçus ou les courriels de compte de l'application partent par le même transport de
+Mailer. Le plafond de ce compte se pose sur le transport lui-même, avec la clé `rate_limiter` d'un transport de Mailer,
+qui nomme un limiteur de `framework.rate_limiter` et que partagent tous les paquets qui envoient par lui :
+
+```yaml
+framework:
+    rate_limiter:
+        mail_provider:
+            policy: sliding_window
+            limit: 600
+            interval: '1 minute'
+    mailer:
+        transports:
+            newsletter:
+                dsn: '%env(NEWSLETTER_MAILER_DSN)%'
+                rate_limiter: mail_provider
+```
+
+Les deux se complètent : le profil règle le rythme de chaque domaine, le transport garde le compte entier sous la limite
+de son fournisseur. Un message que le limiteur du transport refuse est renvoyé dès que ce limiteur le permet ; ce n'est
+ni un échec de son envoi ni un échec que le disjoncteur compte. Une confirmation de double adhésion est retentée par
+Messenger après le délai du limiteur, quelle que soit la stratégie de nouvelle tentative de son transport.

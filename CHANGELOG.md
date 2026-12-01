@@ -4,6 +4,40 @@ All notable changes to `phil/newsletter-bundle` will be documented in this file.
 
 Updates should follow the [Keep a CHANGELOG](https://keepachangelog.com/) principles.
 
+## 0.5.0-alpha - 2026-12-01
+
+### Added
+
+- `bounces.remote_event_consumers`, a list of webhook routes whose mailer events `MailerEventConsumer` consumes, one
+  `remote_event.consumer` tag per route, so that each sender profile can post its events through its own provider
+  account and route. One name alone stays valid, as `remote_event_consumers: <name>` or under the former key
+  `remote_event_consumer`; an empty name is refused.
+- A Mailer transport past the limit of its own `rate_limiter`, the ceiling of the provider account shared by every
+  package that sends through it, is handled: `SendDeliveryHandler` sends the message again once the limiter allows it,
+  through a delayed `SendDelivery`, with no failure counted in the send run or its circuit breaker and the delivery
+  unchanged; `SendConfirmationHandler` throws a `RecoverableMessageHandlingException` whose delay is the limiter's.
+  [The provider's ceiling](doc/configuration.md#the-providers-ceiling) sets it beside the pace of each profile.
+
+### Changed
+
+- The development requirements accept `phil/privacy-bundle` 0.4 and `phil/standard-webhooks-bundle` 0.4, the minor
+  versions of their main branches and no earlier one, so that the package installs on its own beside those bundles.
+- The schedule `newsletter` is stateful by default: the bundle prepends `stateful: true` and
+  `process_only_last_missed_run: true` to `scheduler.schedules.newsletter` of Symfony 8.2, so that a worker that
+  restarts resumes where the last one stopped, sends a missed run once, and runs under the lock `scheduler_newsletter`
+  of `lock.factory` when that service exists. The application's own `scheduler.schedules.newsletter` passes over these
+  options; the doc says how to share the pool and the lock between hosts. `NewsletterSchedule::NAME` holds the name of
+  the schedule.
+- Suggests `ext-intl`, with which the translator formats the ICU messages of the labels that follow a count.
+
+### Fixed
+
+- The labels that follow a count (`preferences.weeks`) are ICU messages of the catalogue `phil_newsletter+intl-icu`,
+  given `{count}`: a count of 0 no longer makes the translator throw an `InvalidArgumentException`, which answered 500,
+  and French puts 0 and a fraction in the singular, as its plural rules ask. A number is printed in the format of the
+  locale (`1,000,000`, `1 000 000`). An application that overrides one of these keys moves it to its own
+  `phil_newsletter+intl-icu` catalogue, in ICU MessageFormat.
+
 ## 0.4.1-alpha - 2026-11-25
 
 ### Security
