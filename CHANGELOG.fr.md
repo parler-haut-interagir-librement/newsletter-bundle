@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=44a0954382e2c21067a38babb6f7a17635d74b2042a7ab7d9ed46ccae1debcc4 -->
+<!-- phil-dev source-sha256=b41c5d29b1da1d623cebddba03baec69ab760bf79339ae4a409626b5a4118f40 -->
 # Journal des modifications
 
 [English](CHANGELOG.md)
@@ -7,9 +7,34 @@ Tous les changements notables de `phil/newsletter-bundle` sont consignés dans c
 
 Les mises à jour suivent les principes de [Keep a CHANGELOG](https://keepachangelog.com/).
 
-## Non publié
+## 0.6.0-alpha - 2026-12-11
 
-La prochaine version est la 0.5.2-alpha.
+### Ajouté
+
+- `DeliveryStatus::Sending` et `DeliveryRepository::claim()` : un envoi encore à faire, en file ou en échec, est marqué
+  comme en cours par une mise à jour conditionnelle, qui dit si elle a abouti. Une implémentation propre à
+  l'application ajoute la méthode.
+
+### Modifié
+
+- `FetchBouncesHandler` lit la boîte des rebonds sous le verrou `phil_newsletter.bounce_mailbox`, et
+  `SendConfirmationHandler` envoie la confirmation d'un abonnement sous un verrou qui lui est propre, tous deux tirés
+  de `lock.factory` quand l'application le définit : un second *worker* qui reçoit le même message en même temps, ou
+  la commande `phil:newsletter:fetch-bounces` à côté de la planification, ne traite rien, plutôt que de compter deux
+  fois chaque rebond temporaire ou d'envoyer deux fois la confirmation. `symfony/lock` est suggéré.
+  `doc/installation.md` dit ce que fait chaque *handler* d'un message traité deux fois.
+- `SendDeliveryHandler` réserve l'envoi avant toute autre chose : quand deux *workers* reçoivent le même
+  `SendDelivery`, seul celui dont la réservation aboutit le vérifie, l'envoie et le compte. Chaque issue enregistre
+  l'envoi, y compris un message retenu par la fenêtre d'envoi ou le rythme, et une exception le rend tel qu'il était.
+  Un *worker* arrêté entre la réservation et l'enregistrement laisse l'envoi à `sending`, qu'aucune nouvelle tentative
+  n'envoie.
+- `SendCampaignHandler` et `SendRuns::resume()` mettent les messages `SendDelivery` en file par lots de 500 par le
+  `BatchDispatcher` de Messenger : un transport qui envoie plusieurs messages à la fois (Doctrine, Redis, AMQP, Amazon
+  SQS) fait une requête par lot. Sur Doctrine et SQLite, 2 500 messages passent d'environ 1 s à environ 50 ms
+  (`QueueingBench`). Un lot que le transport refuse fait échouer le *handler* ; mettre l'exécution en pause puis la
+  reprendre remet ses envois en file.
+
+## 0.5.2-alpha - 2026-12-08
 
 ### Sécurité
 

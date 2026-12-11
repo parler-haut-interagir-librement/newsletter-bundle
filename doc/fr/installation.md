@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=4ff43f91fe8165282f6130b64791681c3bc96bb34ebe3ea5256bad20d52b4803 -->
+<!-- phil-dev source-sha256=2cbd1ad4aac1093fb7fba7f7bb35dc97a76a0021a5037865308e115f7cbcfd07 -->
 # Installation
 
 ```sh
@@ -134,6 +134,11 @@ php bin/console messenger:consume newsletter scheduler_newsletter --time-limit=3
 `NEWSLETTER_CONFIRMATION_TRANSPORT_DSN` nomme une autre file du même serveur, comme
 `doctrine://default?queue_name=newsletter_confirmation`, ou un serveur à part.
 
+Une campagne met ses messages en file par lots de 500 (`BatchDispatcher`), en une requête par lot sur les transports
+qui envoient plusieurs messages à la fois : Doctrine, Redis, AMQP et Amazon SQS. Sur Doctrine et SQLite, 2 500 messages
+prennent environ 50 ms par lots contre environ 1 s un à un (`QueueingBench`). Un autre transport les reçoit un à un,
+comme avant.
+
 Pour envoyer une campagne plus vite, lancez plusieurs *workers* sur `newsletter` plutôt que
 `messenger:consume --concurrency` : une livraison est un travail court, un courriel remis au transport du mailer, et
 avec des messages aussi courts, le processus parent de `--concurrency`, qui prend chaque message du transport et le
@@ -144,6 +149,26 @@ tic de l'horaire soit traité une fois.
 
 Un *worker* vérifie `--time-limit` entre les messages et n'arrête jamais un message en cours : fixez-le plus long que le
 gestionnaire le plus lent, pour qu'un *worker* ne redémarre pas après presque chaque message.
+
+### Un message traité deux fois
+
+Messenger livre un message au moins une fois : un *worker* arrêté avant d'acquitter un message le passe à un autre, sur
+Doctrine et Redis une fois `redeliver_timeout` écoulé, tout de suite sur RabbitMQ, où les deux peuvent tourner
+ensemble. Chaque *handler* du paquet le supporte :
+
+| Message | Traité deux fois |
+|---|---|
+| `SendCampaign` | Chaque envoi est créé une seule fois, sous un identifiant tiré de la campagne et de l'abonné : un second passage ne met rien en file |
+| `SendDelivery` | L'envoi est réservé avant d'être fait : un seul *worker* l'envoie |
+| `DeliverAudienceWebhook` | Chaque tentative d'un événement porte le même `webhook-id`, par lequel le destinataire écarte un doublon |
+| `FetchBounces` | Lue sous le verrou `phil_newsletter.bounce_mailbox` : un second lecteur ne traite rien, plutôt que de compter deux fois chaque rebond temporaire |
+| `SendConfirmation` | Envoyée sous un verrou de son abonnement : de deux *workers* en même temps, l'un n'envoie rien ; un message livré de nouveau après le départ du courriel l'envoie encore, avec le même `Message-ID` |
+| `DispatchDueCampaigns` | Une campagne lancée n'est plus due ; de deux *workers* en même temps, le second ne peut pas créer la même exécution d'envoi, échoue, et trouve la campagne lancée à sa nouvelle tentative |
+
+Les deux verrous viennent de `lock.factory` quand l'application le définit, sans attente : installez `symfony/lock`, et
+donnez-lui un stockage que tous les *workers* partagent, comme Redis ou la base de données, quand ils tournent sur
+plusieurs hôtes. Fixez le `redeliver_timeout` du transport `newsletter` au-dessus du plus long `SendCampaign`, qui
+résout tout le segment avant son dernier lot.
 
 ### L'état de la planification
 

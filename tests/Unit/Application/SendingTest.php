@@ -26,6 +26,7 @@ use Phil\NewsletterBundle\Application\Sending\SenderProfile;
 use Phil\NewsletterBundle\Application\Sending\SenderProfiles;
 use Phil\NewsletterBundle\Application\SubscribeOutcome;
 use Phil\NewsletterBundle\Application\Tracking\ClickTracker;
+use Phil\NewsletterBundle\Domain\Contract\DeliveryRepository;
 use Phil\NewsletterBundle\Domain\Enum\CampaignStatus;
 use Phil\NewsletterBundle\Domain\Enum\ClickTracking;
 use Phil\NewsletterBundle\Domain\Enum\DeliveryStatus;
@@ -43,11 +44,15 @@ use Phil\NewsletterBundle\Domain\Model\Template;
 use Phil\NewsletterBundle\Domain\ValueObject\SendWindow;
 use Phil\NewsletterBundle\Domain\ValueObject\Site;
 use Phil\NewsletterBundle\Tests\Unit\Fixture\Newsletter;
+use Phil\NewsletterBundle\Tests\Unit\Fixture\RecordingLockStore;
+use Phil\NewsletterBundle\Tests\Unit\Fixture\RivalClaims;
 use Phil\NewsletterBundle\Tests\Unit\Fixture\ScriptedThrottle;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\AbstractLogger;
+use RuntimeException;
 use Stringable;
+use Symfony\Component\Lock\LockFactory;
 use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
 use Symfony\Component\Mailer\Header\MetadataHeader;
 use Symfony\Component\Mailer\Header\TrackingHeader;
@@ -265,6 +270,45 @@ final class SendingTest extends TestCase
         self::assertCount(1, $this->newsletter->mailer->sent);
     }
 
+    public function testAMessageAnotherWorkerClaimedIsNotSentTwice(): void
+    {
+        $list = $this->newsletter->list('news', false);
+        $ada = $this->subscribe($list, 'ada@example.com');
+        $this->newsletter->templates->save(new Template('welcome', null, 'Hi', 'Hi', $this->newsletter->clock->now()));
+        $this->newsletter->deliveries->create(new Delivery('d1', $ada->id, null, 'welcome', $this->newsletter->clock->now()));
+
+        $this->deliveryHandler(new RivalClaims($this->newsletter->deliveries))(new SendDelivery('d1'));
+
+        self::assertSame([], $this->newsletter->mailer->sent);
+        self::assertSame([], $this->throttle->domains);
+        self::assertSame(DeliveryStatus::Sending, $this->newsletter->deliveries->get('d1')?->status);
+
+        $this->deliveryHandler()(new SendDelivery('d1'));
+        self::assertSame([], $this->newsletter->mailer->sent, 'A delivery being sent is left to its worker.');
+    }
+
+    public function testAnUnexpectedFailureGivesTheClaimBack(): void
+    {
+        $list = $this->newsletter->list('news', false);
+        $ada = $this->subscribe($list, 'ada@example.com');
+        $this->newsletter->templates->save(new Template('welcome', null, 'Hi', 'Hi', $this->newsletter->clock->now()));
+        $this->newsletter->deliveries->create(new Delivery('d1', $ada->id, null, 'welcome', $this->newsletter->clock->now()));
+
+        $this->throttle->failure = new RuntimeException('The throttle is down.');
+
+        try {
+            $this->deliveryHandler()(new SendDelivery('d1'));
+            self::fail('Expected the failure of the throttle.');
+        } catch (RuntimeException $runtimeException) {
+            self::assertSame('The throttle is down.', $runtimeException->getMessage());
+        }
+
+        self::assertSame([DeliveryStatus::Queued, 0], [$this->newsletter->deliveries->get('d1')?->status, $this->newsletter->deliveries->get('d1')?->attempts]);
+
+        $this->deliveryHandler()(new SendDelivery('d1'));
+        self::assertCount(1, $this->newsletter->mailer->sent);
+    }
+
     public function testATransportPastItsRateLimitSendsTheMessageAgainOnceTheLimiterAllowsItWithoutAFailure(): void
     {
         $list = $this->newsletter->list('news', false);
@@ -399,6 +443,47 @@ final class SendingTest extends TestCase
         self::assertCount(0, $this->newsletter->mailer->sent);
         $this->confirmationHandler()(new SendConfirmation($ada->id, $list->id));
         self::assertSame(['ada@example.com'], array_map(static fn (Email $email): string => $email->getTo()[0]->getAddress(), $mailer->sent));
+    }
+
+    public function testTheConfirmationOfASubscriptionIsSentUnderItsOwnLock(): void
+    {
+        $list = $this->newsletter->list();
+        $this->newsletter->subscriptions->subscribe($list, 'ada@example.com');
+        $ada = $this->newsletter->subscribers->byEmail(Site::default(), 'ada@example.com');
+        self::assertInstanceOf(Subscriber::class, $ada);
+        $store = new RecordingLockStore();
+        $locks = new LockFactory($store);
+        $resource = SendConfirmationHandler::LOCK.hash('sha256', $ada->id.'|'.$list->id);
+        $held = $locks->createLock($resource);
+        self::assertTrue($held->acquire());
+
+        $this->confirmationHandler(locks: $locks)(new SendConfirmation($ada->id, $list->id));
+        self::assertCount(0, $this->newsletter->mailer->sent);
+
+        $held->release();
+        $this->confirmationHandler(locks: $locks)(new SendConfirmation($ada->id, $list->id));
+        self::assertCount(1, $this->newsletter->mailer->sent);
+        self::assertSame([$resource, $resource], $store->resources);
+        self::assertSame([300.0, 60.0], $store->ttls);
+        self::assertSame(2, $store->deleted);
+    }
+
+    public function testTheLockOfAConfirmationIsReleasedWhenTheTransportFails(): void
+    {
+        $list = $this->newsletter->list();
+        $this->newsletter->subscriptions->subscribe($list, 'ada@example.com');
+        $ada = $this->newsletter->subscribers->byEmail(Site::default(), 'ada@example.com');
+        self::assertInstanceOf(Subscriber::class, $ada);
+        $this->newsletter->mailer->failures = 1;
+        $locks = new LockFactory(new RecordingLockStore());
+
+        try {
+            $this->confirmationHandler(locks: $locks)(new SendConfirmation($ada->id, $list->id));
+            self::fail('Expected a transport failure.');
+        } catch (TransportExceptionInterface) {
+        }
+
+        self::assertTrue($locks->createLock(SendConfirmationHandler::LOCK.hash('sha256', $ada->id.'|'.$list->id))->acquire());
     }
 
     public function testATransportPastItsRateLimitHasMessengerRetryTheConfirmationWithTheLimitersDelay(): void
@@ -612,10 +697,10 @@ final class SendingTest extends TestCase
         return new MessageComposer(new Verp('bounces', 'example.com'), 'a-verp-key-of-sixteen-bytes');
     }
 
-    private function deliveryHandler(): SendDeliveryHandler
+    private function deliveryHandler(?DeliveryRepository $deliveries = null): SendDeliveryHandler
     {
         return new SendDeliveryHandler(
-            $this->newsletter->deliveries,
+            $deliveries ?? $this->newsletter->deliveries,
             $this->newsletter->subscribers,
             $this->newsletter->campaigns,
             $this->newsletter->lists,
@@ -648,7 +733,7 @@ final class SendingTest extends TestCase
         return $recipients;
     }
 
-    private function confirmationHandler(?StaticResolver $resolver = null, ?AbstractLogger $logger = null): SendConfirmationHandler
+    private function confirmationHandler(?StaticResolver $resolver = null, ?AbstractLogger $logger = null, ?LockFactory $locks = null): SendConfirmationHandler
     {
         return new SendConfirmationHandler(
             $this->newsletter->subscribers,
@@ -664,6 +749,7 @@ final class SendingTest extends TestCase
             $this->newsletter->clock,
             $resolver,
             $logger,
+            $locks,
         );
     }
 }

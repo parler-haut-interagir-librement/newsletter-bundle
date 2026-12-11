@@ -6,6 +6,32 @@ All notable changes to `phil/newsletter-bundle` will be documented in this file.
 
 Updates should follow the [Keep a CHANGELOG](https://keepachangelog.com/) principles.
 
+## 0.6.0-alpha - 2026-12-11
+
+### Added
+
+- `DeliveryStatus::Sending` and `DeliveryRepository::claim()`: a delivery still to send, queued or failed, is marked as
+  being sent by a conditional update, which says whether it landed. An implementation of the application's own adds
+  the method.
+
+### Changed
+
+- `FetchBouncesHandler` reads the bounce mailbox under the lock `phil_newsletter.bounce_mailbox`, and
+  `SendConfirmationHandler` sends the confirmation of a subscription under a lock of its own, both from `lock.factory`
+  when the application defines it: a second worker handed the same message at once, or the command
+  `phil:newsletter:fetch-bounces` next to the schedule, handles nothing, rather than counting each soft bounce twice
+  or sending the confirmation twice. `symfony/lock` is suggested. `doc/installation.md` tells what each handler does
+  with a message handled twice.
+- `SendDeliveryHandler` claims the delivery before anything else: when two workers are handed the same `SendDelivery`,
+  only the one whose claim lands checks, sends and counts it. Every outcome saves the delivery, a message held by the
+  send window or the pace included, and an exception gives it back as it was. A worker stopped between the claim and
+  the save leaves the delivery `sending`, which no retry sends.
+- `SendCampaignHandler` and `SendRuns::resume()` queue the `SendDelivery` messages by batches of 500 through
+  Messenger's `BatchDispatcher`: a transport that sends several messages at once (Doctrine, Redis, AMQP, Amazon SQS)
+  makes one request per batch. On Doctrine and SQLite, 2,500 messages go from about 1 s to about 50 ms
+  (`QueueingBench`). A batch the transport refuses fails the handler; pausing and resuming the run queues its
+  deliveries again.
+
 ## 0.5.2-alpha - 2026-12-08
 
 ### Security
