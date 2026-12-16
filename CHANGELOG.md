@@ -6,6 +6,48 @@ All notable changes to `phil/newsletter-bundle` will be documented in this file.
 
 Updates should follow the [Keep a CHANGELOG](https://keepachangelog.com/) principles.
 
+## 0.7.0-alpha - 2026-12-16
+
+A report of the bounce mailbox that names no signed delivery no longer changes a
+subscriber, and `BounceMailbox` gains a method.
+
+### Changed
+
+- Requires `phil/markup` 0.4 and `phil/url` 0.2, the minor versions published on 2026-12-15, and no earlier ones.
+- Accepts `phil/standard-webhooks` 0.2, the minor version published on 2026-12-16, as well as 0.1.
+- The development requirements take `phil/privacy-bundle` 0.6 and `phil/standard-webhooks-bundle` 0.5, the minor
+  versions published on 2026-12-11, and no earlier ones.
+
+### Security
+
+- Requires `symfony/http-foundation`, `symfony/mailer`, `symfony/mime`, `symfony/routing` and `symfony/security-core`
+  8.2.2: the security releases of Symfony of 2026-12-16 fix the advisories on the earlier versions, which are no longer
+  accepted. The advisories fixed: `symfony/http-foundation` `CVE-2026-149603` (high), `CVE-2026-149628` (high),
+  `CVE-2026-151726` (high), `CVE-2026-149601`, `CVE-2026-149602`, `CVE-2026-149622`, `CVE-2026-151222` and
+  `CVE-2026-150267`; `symfony/mailer` `CVE-2026-149610` and `CVE-2026-151733`; `symfony/mime` `CVE-2026-149604` (high),
+  `CVE-2026-149605` (high), `CVE-2026-149606` (high), `CVE-2026-149607` and `CVE-2026-149608`; `symfony/routing`
+  `CVE-2026-149619`, `CVE-2026-149620` and `CVE-2026-149621`; `symfony/security-core` `CVE-2026-149612`,
+  `CVE-2026-151742` and `CVE-2026-149627`.
+- A message of the bounce mailbox changes a subscriber only when it names, by a VERP tag signed under the bundle's key,
+  a delivery the bundle sent. Anyone can mail that mailbox: a delivery status notification or an abuse report naming a
+  subscriber's address suppressed it, stopped every message to it and announced it `bounced` or `complained`. A report
+  that names no such delivery — without `bounces.verp`, every report — now changes nothing: `BounceHandler` answers
+  the new `BounceOutcome::Review`, also for the messages `phil/bounce-parser` leaves to review, and
+  `FetchBouncesHandler` sets the message aside through the new `BounceMailbox::setAside()`, which an implementation of
+  the application's own adds; `ImapBounceMailbox` flags it read and `\Flagged`, never deleted, even with
+  `delete: true`. The tag is read from the address the report came to, else from the return path of the message an
+  abuse report returns. A provider's event, posted to a signed webhook, is handled as before. Turn `bounces.verp` on
+  with `bounces.imap`. See [Bounces](doc/bounces.md).
+- A sandboxed template can no longer exhaust the memory or the time of a worker before its output is measured: a
+  string doubled by `set` a few dozen times, a `replace` or a `join` that multiplies its input, or loops nested over
+  long lists ran unbounded until the output was cut at a megabyte. `RenderBudget`, an extension of the sandbox's own
+  environment, checks while the template renders each string a concatenation, a filter or an output produces, captured
+  blocks included (1 MiB), all of them together (16 MiB) and the items the loops walk (10,000); `replace` and `join`
+  measure their result before building it. A template past its budget throws `InvalidNewsletterValue`. See
+  [Templates of administrators and members](doc/campaigns.md#templates-of-administrators-and-members).
+- Requires `phil/email-address` 0.1.1-alpha, its latest security release; earlier versions are no longer accepted.
+- Requires `phil/markup` 0.4.1-alpha, its latest security release; earlier versions are no longer accepted.
+
 ## 0.6.0-alpha - 2026-12-11
 
 ### Added
@@ -13,6 +55,12 @@ Updates should follow the [Keep a CHANGELOG](https://keepachangelog.com/) princi
 - `DeliveryStatus::Sending` and `DeliveryRepository::claim()`: a delivery still to send, queued or failed, is marked as
   being sent by a conditional update, which says whether it landed. An implementation of the application's own adds
   the method.
+- `Membership::$confirmationSentAt` and `SubscriberRepository::markConfirmationSent()`: the membership keeps when the
+  confirmation of a double opt-in left, in the new nullable column `confirmation_sent_at` of
+  `phil_newsletter_membership`, which the schema listener adds. An implementation of the application's own adds the
+  method.
+- `SendRuns::queuePending()` queues again, by batches of 500, the deliveries of a run still to send; `resume()` calls
+  it.
 
 ### Changed
 
@@ -29,8 +77,12 @@ Updates should follow the [Keep a CHANGELOG](https://keepachangelog.com/) princi
 - `SendCampaignHandler` and `SendRuns::resume()` queue the `SendDelivery` messages by batches of 500 through
   Messenger's `BatchDispatcher`: a transport that sends several messages at once (Doctrine, Redis, AMQP, Amazon SQS)
   makes one request per batch. On Doctrine and SQLite, 2,500 messages go from about 1 s to about 50 ms
-  (`QueueingBench`). A batch the transport refuses fails the handler; pausing and resuming the run queues its
-  deliveries again.
+  (`QueueingBench`). A batch the transport refuses fails the handler; Messenger's next attempt at `SendCampaign`
+  queues again the deliveries of the run still to send before it creates the rest, so that a refused batch no longer
+  leaves up to 500 deliveries without a message until the run is paused and resumed.
+- `SendConfirmationHandler` marks the membership once the confirmation left, and sends nothing for a membership
+  already marked: a message Messenger delivers again after the email left no longer sends it a second time.
+  Subscribing again saves a new membership, unmarked, and so asks for a new confirmation.
 
 ## 0.5.2-alpha - 2026-12-08
 

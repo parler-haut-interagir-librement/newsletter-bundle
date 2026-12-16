@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=b41c5d29b1da1d623cebddba03baec69ab760bf79339ae4a409626b5a4118f40 -->
+<!-- phil-dev source-sha256=40ff32b8dd861d1adc5e2f76a41e3bf592e7938c5f0d7aa785bf4fc3da600d22 -->
 # Journal des modifications
 
 [English](CHANGELOG.md)
@@ -7,6 +7,51 @@ Tous les changements notables de `phil/newsletter-bundle` sont consignés dans c
 
 Les mises à jour suivent les principes de [Keep a CHANGELOG](https://keepachangelog.com/).
 
+## 0.7.0-alpha - 2026-12-16
+
+Un rapport de la boîte des rebonds qui ne nomme aucun envoi signé ne change plus
+un abonné, et `BounceMailbox` gagne une méthode.
+
+### Modifié
+
+- Exige `phil/markup` 0.4 et `phil/url` 0.2, les versions mineures publiées le 2026-12-15, et aucune plus ancienne.
+- Accepte `phil/standard-webhooks` 0.2, la version mineure publiée le 2026-12-16, comme la 0.1.
+- Les dépendances de développement prennent `phil/privacy-bundle` 0.6 et `phil/standard-webhooks-bundle` 0.5, les
+  versions mineures publiées le 2026-12-11, et aucune plus ancienne.
+
+### Sécurité
+
+- Exige `symfony/http-foundation`, `symfony/mailer`, `symfony/mime`, `symfony/routing` et `symfony/security-core` en
+  8.2.2 : les versions de sécurité de Symfony du 2026-12-16 corrigent les avis sur les versions antérieures, qui ne sont
+  plus acceptées. Les avis corrigés : `symfony/http-foundation` `CVE-2026-149603` (élevé), `CVE-2026-149628` (élevé),
+  `CVE-2026-151726` (élevé), `CVE-2026-149601`, `CVE-2026-149602`, `CVE-2026-149622`, `CVE-2026-151222` et
+  `CVE-2026-150267` ; `symfony/mailer` `CVE-2026-149610` et `CVE-2026-151733` ; `symfony/mime` `CVE-2026-149604`
+  (élevé), `CVE-2026-149605` (élevé), `CVE-2026-149606` (élevé), `CVE-2026-149607` et `CVE-2026-149608` ;
+  `symfony/routing` `CVE-2026-149619`, `CVE-2026-149620` et `CVE-2026-149621` ; `symfony/security-core`
+  `CVE-2026-149612`, `CVE-2026-151742` et `CVE-2026-149627`.
+- Un message de la boîte des rebonds ne change un abonné que s'il nomme, par une étiquette VERP signée sous la clé du
+  bundle, un envoi que le bundle a fait. N'importe qui peut écrire à cette boîte : une notification d'état de livraison
+  ou un rapport d'abus qui nommait l'adresse d'un abonné la supprimait, arrêtait tout message vers elle et l'annonçait
+  `bounced` ou `complained`. Un rapport qui ne nomme aucun tel envoi — sans `bounces.verp`, tout rapport — ne change
+  plus rien : `BounceHandler` répond le nouveau `BounceOutcome::Review`, aussi pour les messages que
+  `phil/bounce-parser` laisse à la revue, et `FetchBouncesHandler` met le message de côté par la nouvelle méthode
+  `BounceMailbox::setAside()`, qu'une implémentation propre à l'application ajoute ; `ImapBounceMailbox` le marque lu
+  et `\Flagged`, jamais supprimé, même avec `delete: true`. L'étiquette est lue dans l'adresse à laquelle le rapport
+  est arrivé, sinon dans le chemin de retour du message que renvoie un rapport d'abus. Un événement de fournisseur,
+  publié sur un webhook signé, est traité comme avant. Activez `bounces.verp` avec `bounces.imap`. Voir
+  [Rebonds](doc/fr/bounces.md).
+- Un gabarit en bac à sable ne peut plus épuiser la mémoire ni le temps d'un *worker* avant que sa sortie soit mesurée :
+  une chaîne doublée par `set` quelques dizaines de fois, un `replace` ou un `join` qui multiplie son entrée, ou des
+  boucles imbriquées sur de longues listes s'exécutaient sans borne jusqu'à ce que la sortie soit coupée à un
+  mégaoctet. `RenderBudget`, une extension de l'environnement propre au bac à sable, vérifie pendant le rendu chaque
+  chaîne que produit une concaténation, un filtre ou une sortie, blocs capturés compris (1 Mio), toutes ces chaînes
+  ensemble (16 Mio) et les éléments que parcourent les boucles (10 000) ; `replace` et `join` mesurent leur résultat
+  avant de le construire. Un gabarit qui dépasse son budget lève `InvalidNewsletterValue`. Voir
+  [Les gabarits des administrateurs et des membres](doc/fr/campaigns.md#les-gabarits-des-administrateurs-et-des-membres).
+- Exige `phil/email-address` 0.1.1-alpha, sa dernière version de sécurité ; les versions antérieures ne sont plus
+  acceptées.
+- Exige `phil/markup` 0.4.1-alpha, sa dernière version de sécurité ; les versions antérieures ne sont plus acceptées.
+
 ## 0.6.0-alpha - 2026-12-11
 
 ### Ajouté
@@ -14,6 +59,12 @@ Les mises à jour suivent les principes de [Keep a CHANGELOG](https://keepachang
 - `DeliveryStatus::Sending` et `DeliveryRepository::claim()` : un envoi encore à faire, en file ou en échec, est marqué
   comme en cours par une mise à jour conditionnelle, qui dit si elle a abouti. Une implémentation propre à
   l'application ajoute la méthode.
+- `Membership::$confirmationSentAt` et `SubscriberRepository::markConfirmationSent()` : l'abonnement garde le moment
+  où la confirmation d'une double confirmation est partie, dans la nouvelle colonne nullable `confirmation_sent_at` de
+  `phil_newsletter_membership`, que l'écouteur du schéma ajoute. Une implémentation propre à l'application ajoute la
+  méthode.
+- `SendRuns::queuePending()` remet en file, par lots de 500, les envois d'une exécution qui restent à faire ;
+  `resume()` l'appelle.
 
 ### Modifié
 
@@ -31,8 +82,12 @@ Les mises à jour suivent les principes de [Keep a CHANGELOG](https://keepachang
 - `SendCampaignHandler` et `SendRuns::resume()` mettent les messages `SendDelivery` en file par lots de 500 par le
   `BatchDispatcher` de Messenger : un transport qui envoie plusieurs messages à la fois (Doctrine, Redis, AMQP, Amazon
   SQS) fait une requête par lot. Sur Doctrine et SQLite, 2 500 messages passent d'environ 1 s à environ 50 ms
-  (`QueueingBench`). Un lot que le transport refuse fait échouer le *handler* ; mettre l'exécution en pause puis la
-  reprendre remet ses envois en file.
+  (`QueueingBench`). Un lot que le transport refuse fait échouer le *handler* ; la tentative suivante de Messenger sur
+  `SendCampaign` remet en file les envois de l'exécution qui restent à faire avant de créer le reste, de sorte qu'un lot
+  refusé ne laisse plus jusqu'à 500 envois sans message tant que l'exécution n'est pas mise en pause puis reprise.
+- `SendConfirmationHandler` marque l'abonnement une fois la confirmation partie, et n'envoie rien pour un abonnement
+  déjà marqué : un message que Messenger livre de nouveau après le départ du courriel ne l'envoie plus une seconde
+  fois. S'abonner de nouveau enregistre un nouvel abonnement, sans marque, et demande donc une nouvelle confirmation.
 
 ## 0.5.2-alpha - 2026-12-08
 

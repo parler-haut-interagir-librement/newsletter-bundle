@@ -69,10 +69,21 @@ environment of its own with nothing registered, under a strict `SecurityPolicy`:
 | Functions, methods, properties | none |
 
 The context holds strings, numbers, lists and the purified body. The range operator `1..1000000` is refused when a
-template compiles, so that no template loops more times than its data has items; the output is cut at a megabyte; a
-source holds at most 64 KiB. A template that breaks the policy throws `InvalidNewsletterValue`; `check()` tells an
-editor before the template is saved. The compiled templates are kept for the next message, up to 64, and forgotten on
-`reset()`.
+template compiles, so that no template loops more times than its data has items; a source holds at most 64 KiB.
+`RenderBudget` bounds what one render spends while it runs, before the output is measured, so that a template exhausts
+neither the memory nor the time of a worker — a string doubled twenty times by `set`, a `replace` or a `join` that
+multiplies its input, loops nested over long lists:
+
+| Budget of one render | |
+|---|---|
+| Each string a concatenation, a filter or an output produces, captured blocks included | 1 MiB |
+| All those strings together | 16 MiB |
+| Items the loops walk, all loops together | 10,000 |
+| The output | 1 MiB |
+
+`replace` and `join` measure their result before building it. A template past its budget, or that breaks the policy,
+throws `InvalidNewsletterValue`; `check()` tells an editor before the template is saved. The compiled templates are kept
+for the next message, up to 64, and forgotten on `reset()`.
 
 The bundle requires Twig 3.31.1 or later: before it, `join`, `first` and `last` could read the public properties of an
 object of the context that is not iterable, and an assignment, a test or a spread argument could call `__toString()`
@@ -103,9 +114,11 @@ each new delivery gets a `SendDelivery` message. The messages leave by batches o
 request per batch rather than one per recipient. Once they are all queued, the run keeps how many it holds. The
 schedule `newsletter` starts the scheduled campaigns every minute.
 
-When the transport refuses a batch, the handler fails and Messenger retries `SendCampaign`: the deliveries already
-created are not queued twice, so those of the refused batch wait without a message, and the run is never completed.
-Pause the run, then resume it: `SendRuns::resume()` queues again every delivery it holds that is still to send.
+When the transport refuses a batch, the handler fails and Messenger retries `SendCampaign`. The new attempt finds the
+run still queuing and first queues again, through `SendRuns::queuePending()`, every delivery of the run still to send —
+those of the refused batch, whose messages never left —, then creates and queues the rest. A delivery queued twice is
+sent once: the worker that claims it first sends it. Once Messenger gives up, the run is never completed: pause it,
+then resume it, and `SendRuns::resume()` queues again every delivery it holds that is still to send.
 
 Each `SendDelivery` checks the subscriber again: one who left the list, paused, bounced or complained since is
 skipped, and so is everyone when the campaign was cancelled. Outside the profile's send window, the message is sent

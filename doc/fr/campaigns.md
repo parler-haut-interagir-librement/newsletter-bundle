@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=fbeba5648f5d7a034ad6a66292c3f32c993463554d753d809139121061655da2 -->
+<!-- phil-dev source-sha256=17a4701fcbeb26b0d0ec539ca29de8c8415a6d8cbfe3ae1fe01b7d7b9ad6517c -->
 # Campagnes
 
 Une `Campaign` est un message à une liste, ou à un segment de celle-ci : un sujet, un préentête — la ligne que les
@@ -74,10 +74,21 @@ sur un environnement à part où rien n'est enregistré, sous une `SecurityPolic
 | Fonctions, méthodes, propriétés | aucune |
 
 Le contexte contient des chaînes, des nombres, des listes et le corps assaini. L'opérateur d'intervalle `1..1000000` est
-refusé quand un gabarit se compile, pour qu'aucun gabarit ne boucle plus de fois que ses données n'ont d'éléments ; la
-sortie est coupée à un mégaoctet ; une source contient 64 Kio au plus. Un gabarit qui enfreint la politique lève
-`InvalidNewsletterValue` ; `check()` avertit un éditeur avant la sauvegarde du gabarit. Les gabarits compilés sont gardés
-pour le message suivant, jusqu'à 64, et oubliés à `reset()`.
+refusé quand un gabarit se compile, pour qu'aucun gabarit ne boucle plus de fois que ses données n'ont d'éléments ; une
+source contient 64 Kio au plus. `RenderBudget` borne ce qu'un rendu dépense pendant qu'il s'exécute, avant que la sortie
+soit mesurée, pour qu'un gabarit n'épuise ni la mémoire ni le temps d'un *worker* — une chaîne doublée vingt fois par
+`set`, un `replace` ou un `join` qui multiplie son entrée, des boucles imbriquées sur de longues listes :
+
+| Budget d'un rendu | |
+|---|---|
+| Chaque chaîne que produit une concaténation, un filtre ou une sortie, blocs capturés compris | 1 Mio |
+| Toutes ces chaînes ensemble | 16 Mio |
+| Éléments que parcourent les boucles, toutes ensemble | 10 000 |
+| La sortie | 1 Mio |
+
+`replace` et `join` mesurent leur résultat avant de le construire. Un gabarit qui dépasse son budget, ou qui enfreint la
+politique, lève `InvalidNewsletterValue` ; `check()` avertit un éditeur avant la sauvegarde du gabarit. Les gabarits
+compilés sont gardés pour le message suivant, jusqu'à 64, et oubliés à `reset()`.
 
 Le bundle exige Twig 3.31.1 ou plus récent : avant cette version, `join`, `first` et `last` pouvaient lire les
 propriétés publiques d'un objet du contexte qui n'est pas itérable, et une affectation, un test ou un argument étalé
@@ -109,10 +120,12 @@ la fois — Doctrine, Redis, AMQP, Amazon SQS — fait une requête par lot plut
 qu'ils sont tous en file, l'exécution garde leur nombre. La planification `newsletter` démarre les campagnes planifiées
 chaque minute.
 
-Quand le transport refuse un lot, le *handler* échoue et Messenger réessaie `SendCampaign` : les envois déjà créés ne
-sont pas remis en file deux fois, de sorte que ceux du lot refusé attendent sans message, et l'exécution n'est jamais
-terminée. Mettez l'exécution en pause, puis reprenez-la : `SendRuns::resume()` remet en file chaque envoi qu'elle
-retient et qui reste à faire.
+Quand le transport refuse un lot, le *handler* échoue et Messenger réessaie `SendCampaign`. La nouvelle tentative
+trouve l'exécution encore en cours de mise en file et remet d'abord en file, par `SendRuns::queuePending()`, chaque
+envoi de l'exécution qui reste à faire — ceux du lot refusé, dont les messages ne sont jamais partis —, puis crée et
+met en file le reste. Un envoi mis en file deux fois part une seule fois : le *worker* qui le réclame le premier
+l'envoie. Une fois que Messenger abandonne, l'exécution n'est jamais terminée : mettez-la en pause, puis reprenez-la, et
+`SendRuns::resume()` remet en file chaque envoi qu'elle retient et qui reste à faire.
 
 Chaque `SendDelivery` vérifie de nouveau l'abonné : celui qui a quitté la liste, s'est mis en pause, a rebondi ou s'est
 plaint entre-temps est ignoré, tout comme tout le monde quand la campagne a été annulée. Hors de la fenêtre d'envoi du
