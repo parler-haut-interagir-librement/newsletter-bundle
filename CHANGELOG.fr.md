@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=40ff32b8dd861d1adc5e2f76a41e3bf592e7938c5f0d7aa785bf4fc3da600d22 -->
+<!-- phil-dev source-sha256=28ef41b836df4b57b530ac786b565de8da7a2da20a99d3c35270b4ead88bbae4 -->
 # Journal des modifications
 
 [English](CHANGELOG.md)
@@ -6,6 +6,36 @@
 Tous les changements notables de `phil/newsletter-bundle` sont consignés dans ce fichier.
 
 Les mises à jour suivent les principes de [Keep a CHANGELOG](https://keepachangelog.com/).
+
+## 0.8.0-alpha - 2026-12-18
+
+### Ajouté
+
+- `render_budget.max_value_bytes`, `render_budget.max_total_bytes` et `render_budget.max_loop_items` fixent ce qu'un
+  rendu de gabarit en bac à sable peut dépenser ; les défauts restent 1 Mio par chaîne, 16 Mio en tout et 10 000
+  éléments de boucle. `RenderBudget` les prend à sa construction, et `SandboxedTemplates` prend son `RenderBudget`.
+  Voir [Campagnes](doc/fr/campaigns.md).
+- `phil:newsletter:fetch-bounces` avertit quand `bounces.imap` est activée sans `bounces.verp` : la configuration est
+  acceptée, mais les rapports de la boîte ne nomment aucun envoi signé et ne changent aucun abonné. Voir
+  [Rebonds](doc/fr/bounces.md).
+
+### Modifié
+
+- Les dépendances de développement acceptent `phil/standard-webhooks-bundle` 0.6, la version mineure qu'ouvre sa branche
+  principale, comme la 0.5.
+- Accepte `phil/url` 0.3, la version mineure qu'ouvre sa branche principale, ainsi que 0.2.
+
+### Corrigé
+
+- Un message de la boîte des rebonds que `phil/bounce-parser` ne reconnaît pas — un pourriel envoyé à l'adresse des
+  rebonds, une réponse écrite par une personne — est de nouveau ignoré, comme avant la 0.7.0-alpha : `BounceHandler`
+  répond `BounceOutcome::Ignored` et le message est marqué lu, ou supprimé avec `delete: true`, au lieu d'être mis de
+  côté et `\Flagged`. Seuls les rapports que le parseur reconnaît mais qui ne nomment aucun envoi signé, ou qu'il laisse
+  à la revue, sont mis de côté pour un opérateur. Voir [Rebonds](doc/fr/bounces.md).
+
+### Sécurité
+
+- Exige `phil/markup` 0.5.0-alpha, son dernier correctif de sécurité ; les versions antérieures ne sont plus acceptées.
 
 ## 0.7.0-alpha - 2026-12-16
 

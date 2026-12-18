@@ -6,6 +6,36 @@ All notable changes to `phil/newsletter-bundle` will be documented in this file.
 
 Updates should follow the [Keep a CHANGELOG](https://keepachangelog.com/) principles.
 
+## 0.8.0-alpha - 2026-12-18
+
+### Added
+
+- `render_budget.max_value_bytes`, `render_budget.max_total_bytes` and `render_budget.max_loop_items` set what one
+  render of a sandboxed template may spend; the defaults stay 1 MiB per string, 16 MiB in all and 10,000 loop items.
+  `RenderBudget` takes them in its constructor, and `SandboxedTemplates` takes its `RenderBudget`. See
+  [Campaigns](doc/campaigns.md).
+- `phil:newsletter:fetch-bounces` warns when `bounces.imap` is on without `bounces.verp`: the configuration is
+  accepted, but the reports of the mailbox name no signed delivery and change no subscriber. See
+  [Bounces](doc/bounces.md).
+
+### Changed
+
+- The development requirements accept `phil/standard-webhooks-bundle` 0.6, the minor version its main branch opens, as
+  well as 0.5.
+- Accepts `phil/url` 0.3, the minor version its main branch opens, as well as 0.2.
+
+### Fixed
+
+- A message of the bounce mailbox that `phil/bounce-parser` does not recognise — spam sent to the bounce address, a
+  reply written by a person — is ignored again, as before 0.7.0-alpha: `BounceHandler` answers `BounceOutcome::Ignored`
+  and the message is marked read, or deleted with `delete: true`, instead of being set aside and `\Flagged`. Only the
+  reports the parser recognises but that name no signed delivery, or that it leaves to review, are set aside for an
+  operator. See [Bounces](doc/bounces.md).
+
+### Security
+
+- Requires `phil/markup` 0.5.0-alpha, its latest security release; earlier versions are no longer accepted.
+
 ## 0.7.0-alpha - 2026-12-16
 
 A report of the bounce mailbox that names no signed delivery no longer changes a
