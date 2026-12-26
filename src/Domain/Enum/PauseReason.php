@@ -15,8 +15,14 @@ enum PauseReason: string
     /** The share of messages that bounced crossed its threshold. */
     case Bounces = 'bounces';
 
-    /** The share of messages reported as spam crossed its threshold. */
+    /** The share of messages reported as spam crossed its threshold, in the run or, before it sent, in the recent runs of its profile. */
     case Complaints = 'complaints';
+
+    /** Before the run sent: the SPF, DKIM or DMARC of its sender profile fails. */
+    case Authentication = 'authentication';
+
+    /** Before the run sent: its sender profile does not say who sends. */
+    case Identification = 'identification';
 
     /** An operator paused it. */
     case Operator = 'operator';

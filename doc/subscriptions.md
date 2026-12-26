@@ -18,22 +18,47 @@ application knows them by when it gives one — the external id —, and where t
 
 ```php
 use Phil\NewsletterBundle\Application\Subscriptions;
+use Phil\NewsletterBundle\Domain\Enum\ConsentSource;
+use Phil\NewsletterBundle\Domain\ValueObject\ConsentEvidence;
 
-$outcome = $subscriptions->subscribe($list, 'ada@example.com', externalId: $user->getId());
+$consent = new ConsentEvidence(ConsentSource::Application, $textShown);
+
+$outcome = $subscriptions->subscribe($list, 'ada@example.com', $consent, externalId: $user->getId(), addressVerified: true);
 $subscriptions->confirm($subscriberId, $list->id);
-$subscriptions->join($subscriberId, $otherList);
+$subscriptions->join($subscriberId, $otherList, $consent);
 $subscriptions->leave($subscriberId, $list->id, UnsubscribeReason::TooFrequent);
 $subscriptions->pause($subscriberId, new DateTimeImmutable('+4 weeks'));
 $subscriptions->resume($subscriberId);
 ```
 
-`subscribe()` validates the address with `phil/email-address` — its syntax, its top-level domain and disposable
-domains — and throws `SubscriptionRefused` with the problems and a suggestion for a typo. It never asks the DNS: the
-request that subscribes does not wait on a resolver. An address that bounced or complained is subscribed to nothing and
-sent nothing. A list with a double opt-in keeps the subscription pending and sends the confirmation through Messenger;
-its signed link is valid seven days. The subscription keeps when the confirmation left: a message Messenger delivers
+`subscribe()` and `join()` ask for [the proof of the consent](#the-proof-of-consent) first. `subscribe()` then validates
+the address with `phil/email-address` — its syntax, its top-level domain and disposable domains — and throws
+`SubscriptionRefused` with the problems and a suggestion for a typo. It never asks the DNS: the request that subscribes
+does not wait on a resolver. An address that bounced or complained is subscribed to nothing and sent nothing. A list
+with a double opt-in keeps the subscription pending and sends the confirmation through Messenger; its signed link is
+valid seven days. That holds for an active or paused subscriber too, since anyone can type their address on the form:
+they keep their other lists while the new one waits, and a list never confirmed does not keep subscribed someone who
+leaves the others. `join()` sends no confirmation: call it for a subscriber the application knows and whose consent it
+has, as the preference center does. The subscription keeps when the confirmation left: a message Messenger delivers
 again sends nothing more, and subscribing again starts a new confirmation. Each change is saved, then announced by an
 `AudienceChanged` event.
+
+## The identifier of the application
+
+`externalId` ties a subscriber to a person of the application: their access and erasure requests, the triggers of the
+automations and the webhooks go by it. Anyone can type someone else's address, so it is tied only once the address is
+known to be that person's:
+
+- with `addressVerified: true`, at once, even when the subscriber is already there without an identifier: pass it only
+  for an address the application confirmed itself, such as the one of the account signed in;
+- without it, on a list with a double opt-in, when the link of the confirmation is used; until then, the events carry no
+  external id. When two requests wait for the same list with different identifiers, or one
+  without any, nothing tells which one the person answers: none is tied. Leaving forgets the one that waits;
+- without it, on a list without a double opt-in, never.
+
+An identifier already tied is never replaced. One limit remains: a person who confirms a request they did not make, for
+a list they do want, ties their address to whoever made it. An application that has verified addresses avoids it by
+subscribing with those only.
 
 ## The limits of the form
 
@@ -83,7 +108,11 @@ address's domain receives mail before it sends the confirmation:
 The notice names the subscriber and the list by their identifiers and the answer of the DNS (`no_record` or
 `null_mx`), never the address, as every message and log line of the bundle does. A refused subscription is not
 announced. Subscribing again starts a new confirmation, and a new check: a domain whose mail servers were missing for a
-while is accepted once they answer. An address at an IP literal is not checked.
+while is accepted once they answer. An address at an IP literal is not checked. Someone who confirms, or leaves, while
+the DNS is asked keeps what they chose.
+
+A transport that refuses the confirmation throws `MailNotSent`, for Messenger to retry: it names neither the address nor
+what the server answered.
 
 The message itself carries the identifiers of the subscriber and the list only; what the worker needs is read from the
 store when it handles it.
@@ -92,7 +121,7 @@ store when it handles it.
 
 | Page | What it does |
 |---|---|
-| Subscription | A form with the address, a CSRF token and a hidden field robots fill in, under [the limits of the form](#the-limits-of-the-form). It gives the same answer whatever became of the address, so that nobody learns from it who is subscribed. |
+| Subscription | A form with the address, a CSRF token and a hidden field robots fill in, under [the limits of the form](#the-limits-of-the-form). It gives the same answer whatever became of the address, so that nobody learns from it who is subscribed. Above the button, the text of the consent says who asks for it, for what, and how to withdraw it. |
 | Confirmation | A button that confirms; following the link alone confirms nothing, since mail scanners follow links. |
 | Unsubscription | A choice between the list of the message and every list, and an optional reason. |
 | Preference center | The site's lists to tick, a pause of one, four or twelve weeks, coming back, leaving everything. |
@@ -101,6 +130,73 @@ The pages are Twig templates under `@PhilNewsletter/pages/`, extending `@PhilNew
 override that layout in `templates/bundles/PhilNewsletterBundle/pages/layout.html.twig` to wear the site's. Their
 texts are in the translation domain `phil_newsletter`, in English and French. A link that is not the newsletter's, or
 expired, gets a `404`. The pages are never cached, never indexed and send no referrer.
+
+## The proof of consent
+
+CASL (s. 13) puts the proof of consent on the sender. Each change leaves a row of it, which nothing changes afterwards,
+in the table `phil_newsletter_consent`:
+
+| Element | What is kept |
+|---|---|
+| What | `requested` while a double opt-in waits, `given` or `withdrawn` |
+| Provenance | `form`, `confirmation`, `preferences`, `unsubscribe`, `automation`, `application` or `erasure` |
+| Text | What the page showed, in the visitor's language, with the identity of the sender |
+| Reason | Why the consent is implied, where no text was shown |
+| Version | The `consent.form_version` of the time |
+| Date | The instant of the change |
+
+The address is kept there as a keyed hash, never in clear: the history of an address one knows is found, the addresses
+are not.
+
+```php
+use Phil\NewsletterBundle\Application\Consents;
+
+foreach ($consents->history($site, 'ada@example.com') as $record) {
+    $record->act;                       // ConsentAct::Given
+    $record->evidence->source;          // ConsentSource::Form
+    $record->evidence->wording;         // "By subscribing, you agree…"
+    $record->evidence->formVersion;     // 2026-12
+    $record->evidence->implied;         // ImpliedConsent, or null
+    $record->at;
+}
+```
+
+An application that subscribes from a form of its own says what the person agreed to:
+
+```php
+use Phil\NewsletterBundle\Domain\Enum\ConsentSource;
+use Phil\NewsletterBundle\Domain\ValueObject\ConsentEvidence;
+
+$subscriptions->subscribe($list, $email, new ConsentEvidence(ConsentSource::Application, $textShown, 'signup-3'));
+```
+
+A person who was shown no text may have consented implicitly. The application then names the reason, one of those of
+CASL (s. 10(9)):
+
+```php
+use Phil\NewsletterBundle\Domain\Enum\ImpliedConsent;
+
+$subscriptions->subscribe($list, $email, new ConsentEvidence(ConsentSource::Application, implied: ImpliedConsent::BusinessRelationship));
+```
+
+| `ImpliedConsent` | When |
+|---|---|
+| `BusinessRelationship` | A purchase or a contract in the last two years, an inquiry in the last six months |
+| `NonBusinessRelationship` | A donation, volunteer work or a membership in the last two years |
+| `PublishedAddress` | The person published the address conspicuously, without refusing messages, and these concern their role |
+| `DisclosedAddress` | The person gave the address to the sender, without refusing messages, and these concern their role |
+
+Neither a text nor a reason: `subscribe()` and `join()` throw `InvalidNewsletterValue` and keep nothing. Both at once are
+refused too. Only an automation, whose source is `ConsentSource::Automation`, joins a list with its provenance alone.
+
+**An implied consent expires**: two years after the purchase, the donation or the end of the membership, six months
+after the inquiry. The bundle does not know these dates and withdraws nothing by itself: the application calls `leave()`
+in time, or asks for an express consent before.
+
+The proof outlives the erasure of the subscriber, which adds a withdrawal to it, for as long as a claim may be made. The
+command `phil:newsletter:purge-consents`, to schedule each day, deletes the histories whose consent was withdrawn more
+than `consent.proof_years` years ago; that of a consent in force stays. A new `secret` makes the histories written
+before it impossible to find.
 
 ## One-click unsubscription
 
@@ -123,3 +219,20 @@ $engagement->unsubscribeReasons($site, new DateTimeImmutable('-30 days'));   // 
 A standalone site has one site, `default`, or the one `site` names. An application that serves several replaces the
 `CurrentSite` service with one that reads the request's site; lists, subscribers and campaigns are then kept apart by
 site, and a template without a site is shared by all of them. The same address on two sites is two subscribers.
+
+Each site needs its base address, `sites.<key>.base_url`, `default` included: the links of its messages carry signed
+tokens, and a worker has no request to take a host from. Rather than write the host of the router, which may be
+another site's, the bundle throws `SiteWithoutBaseUrl`, which names the option to set, when the address is missing or
+blank:
+
+| When | What is refused |
+|---|---|
+| A list is saved by the bundle's `MailingListRepository` | The list |
+| Someone subscribes to a list saved before | The subscription; nothing is kept of it |
+| A campaign is sent or scheduled | The campaign, which stays as it was |
+| A campaign scheduled before comes due | It stays scheduled, with an error in the log every minute; the others start |
+| A worker handles a message queued before | The message, which Messenger does not retry; its delivery stays queued |
+
+Once the address is set, restart the workers. The messages refused are in Messenger's failure transport, when the
+application has one: `messenger:failed:retry` sends them. Without one, pause then resume the send run of the campaign,
+which queues again what it still holds.

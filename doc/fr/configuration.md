@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=91fac3d9e3006e59ebade8cd83f4dc295e40f14656cfbbf07337e2b8d4f09f08 -->
+<!-- phil-dev source-sha256=524f8bc31c1f480e1be36b4a4bafa64a91260331932d73db516a6703984cdf29 -->
 # Configuration
 
 La configuration du bundle se trouve sous `phil_newsletter` :
@@ -18,12 +18,14 @@ phil_newsletter:
             from: 'news@example.com'
             from_name: 'Example'
             reply_to: 'hello@example.com'
+            identity: { name: 'Example Inc.', mailing_address: '1 Main Street, Montréal QC H2X 1Y4', contact: 'hello@example.com' }
             transport: newsletter
             unsubscribe_mailbox: 'leave@example.com'
             window: { days: [1, 2, 3, 4, 5], from: '09:00', until: '17:00', timezone: 'America/Toronto' }
             daily_cap: 5000
             rate: 120
             domain_rates: { gmail.com: 60, outlook.com: 60 }
+            authentication: { dkim_selectors: [s1, s2], spf_includes: ['_spf.provider.example'], return_path: 'bounces.example.com' }
     clicks:
         minimum_seconds: 10
     bounces:
@@ -37,6 +39,9 @@ phil_newsletter:
             per_ip: { limit: 10, interval: '1 hour' }
             per_address: { limit: 5, interval: '1 hour' }
             resend_delay: '5 minutes'
+    consent:
+        form_version: '2026-12'
+        proof_years: 3
     webhooks:
         crm: { url: 'https://crm.example.com/hooks/newsletter', events: [confirmed, unsubscribed] }
     render_budget:
@@ -53,6 +58,11 @@ phil_newsletter:
         transport_failure_rate: 10
         bounce_rate: 5
         complaint_rate: 0.3
+    before_sending:             # "before_sending: false" turns it off
+        authentication: true
+        complaint_rate: 0.3
+        complaint_minimum: 100
+        complaint_days: 30
 ```
 
 | Option | Valeur par défaut | Ce qu'elle fait |
@@ -62,7 +72,7 @@ phil_newsletter:
 | `connection` | `doctrine.dbal.default_connection` | La connexion DBAL des tables. |
 | `check_mail_domain` | `true` | Si le worker qui envoie la confirmation d'une double confirmation demande d'abord au DNS que le domaine de l'adresse reçoit du courriel, et refuse l'abonnement sinon ; la requête n'attend jamais le DNS. |
 | `site` | `default` | Le site d'une application autonome. |
-| `sites.<key>.base_url` | — | L'adresse de base de chaque site, avant les chemins des liens dans les messages. Sans elle, le contexte du routeur. |
+| `sites.<key>.base_url` | — | L'adresse de base de chaque site, avant les chemins des liens dans les messages. La liste d'un site qui n'en a pas est refusée, par `SiteWithoutBaseUrl` : l'hôte du routeur ne sert jamais. Voir [Les sites](subscriptions.md#les-sites). |
 | `default_profile` | `default` | Le profil d'une liste sans profil propre, et d'un gabarit envoyé seul. |
 | `profiles.<name>` | un profil `default` de `newsletter@example.com` | Les profils d'expéditeur. Voir [Campagnes](campaigns.md#les-profils-dexpéditeur). |
 | `clicks.minimum_seconds` | `10` | Un clic aussi proche de l'envoi de son message est celui d'une machine, non compté. |
@@ -75,6 +85,8 @@ phil_newsletter:
 | `subscription.rate_limit.per_ip.limit`, `.interval` | `10`, `1 hour` | Les abonnements par adresse de client, ou par réseau IPv6 /64, dans chaque intervalle. |
 | `subscription.rate_limit.per_address.limit`, `.interval` | `5`, `1 hour` | Les abonnements par adresse saisie, sur chaque site, abonnée ou non, dans chaque intervalle. |
 | `subscription.rate_limit.resend_delay` | `5 minutes` | Le délai avant qu'une autre confirmation soit envoyée au même abonné. |
+| `consent.form_version` | `1` | La version du formulaire gardée avec chaque consentement, 64 caractères au plus : changez-la quand le texte ou le gabarit d'une page change. Voir [La preuve du consentement](subscriptions.md#la-preuve-du-consentement). |
+| `consent.proof_years` | `3` | Combien d'années la preuve d'un consentement est gardée après son retrait, de 3 à 10. |
 | `webhooks.<name>` | aucun | Les récepteurs des événements d'audience ; un `events` vide les envoie tous. Exige `phil/standard-webhooks-bundle`. |
 | `render_budget.max_value_bytes` | `1048576` (1 Mio) | Les octets de chaque chaîne que produit un rendu de gabarit. Voir [Les gabarits des administrateurs et des membres](campaigns.md#les-gabarits-des-administrateurs-et-des-membres). |
 | `render_budget.max_total_bytes` | `16777216` (16 Mio) | Les octets de toutes les chaînes d'un rendu ensemble. |
@@ -82,18 +94,24 @@ phil_newsletter:
 | `preview_role` | `ROLE_ADMIN` | Le rôle auquel répond l'aperçu de l'éditeur. |
 | `approval.required` | `true` | Si une campagne n'est envoyée, ou démarrée à son heure, qu'une fois approuvée. Voir [Approbation](campaigns.md#approbation). |
 | `approval.role` | `ROLE_NEWSLETTER_APPROVER` | Le rôle qui approuve les campagnes. |
-| `approval.four_eyes` | `false` | Si l'approbateur doit être quelqu'un d'autre que l'auteur de la campagne. |
+| `approval.four_eyes` | `false` | Si l'approbateur doit être quelqu'un qui n'a ni écrit ni modifié la campagne. |
 | `circuit_breaker.enabled` | `true` | Met en pause une exécution d'envoi dont les échecs de transport, les rebonds ou les plaintes montent ; `circuit_breaker: false` le désactive. Voir [Les exécutions d'envoi et le disjoncteur](campaigns.md#les-exécutions-denvoi-et-le-disjoncteur). |
 | `circuit_breaker.minimum` | `100` | Les messages tentés, depuis le démarrage ou la reprise de l'exécution, avant que les parts soient lues. |
 | `circuit_breaker.transport_failure_rate` | `10` | La part des tentatives que le transport de courriel a refusées, en pourcentage, au-delà de laquelle l'exécution se met en pause. |
 | `circuit_breaker.bounce_rate` | `5` | La part des messages envoyés qui ont rebondi, en pourcentage, au-delà de laquelle l'exécution se met en pause. |
 | `circuit_breaker.complaint_rate` | `0.3` | La part des messages envoyés signalés comme pourriel, en pourcentage, au-delà de laquelle l'exécution se met en pause. |
+| `before_sending.enabled` | `true` | Met en pause l'exécution d'une campagne avant son premier message quand son profil d'expéditeur ne peut pas envoyer ; `before_sending: false` le désactive. Voir [Le contrôle avant envoi](campaigns.md#le-contrôle-avant-envoi). |
+| `before_sending.authentication` | `true` | Si le SPF, le DKIM et le DMARC du profil, lus dans le DNS, doivent réussir et s'aligner. Une confirmation ou un gabarit envoyé seul part quand même, avec un avertissement dans le journal. |
+| `before_sending.complaint_rate` | `0.3` | La part des messages récents du profil signalés comme pourriel, en pourcentage, au-delà de laquelle il est bloqué. |
+| `before_sending.complaint_minimum` | `100` | Les messages récents envoyés avant que cette part soit lue. |
+| `before_sending.complaint_days` | `30` | Sur combien de jours les exécutions d'envoi sont lues. |
 
 Chaque profil :
 
 | Clé | Valeur par défaut | Ce qu'elle fait |
 |---|---|---|
 | `from`, `from_name` | — , `''` | L'expéditeur. |
+| `identity.name`, `.mailing_address`, `.contact` | — | Qui envoie : le nom sous lequel il fait affaire, son adresse postale, et un numéro de téléphone, une adresse courriel ou une adresse web où le joindre, 500 caractères au plus chacun. Sans les trois, le profil n'envoie rien. Voir [L'identification de l'expéditeur](campaigns.md#lidentification-de-lexpéditeur). |
 | `reply_to` | `null` | L'adresse de réponse. |
 | `transport` | `null` | Un transport de `framework.mailer.transports`, choisi avec `X-Transport` ; sinon le transport par défaut. |
 | `unsubscribe_mailbox` | `null` | Une adresse ajoutée à `List-Unsubscribe` comme `mailto:`. |
@@ -101,6 +119,9 @@ Chaque profil :
 | `daily_cap` | `null` | Le plus grand nombre de messages envoyés en une journée. |
 | `rate` | `120` | Messages par minute vers un domaine de destinataire. |
 | `domain_rates` | aucun | Messages par minute vers les domaines nommés. |
+| `authentication.dkim_selectors` | aucun | Les sélecteurs avec lesquels le transport signe, sans `._domainkey` ; sans aucun, `before_sending.authentication` bloque le profil. |
+| `authentication.spf_includes` | aucun | Les domaines que l'enregistrement SPF inclut, comme celui du fournisseur. |
+| `authentication.return_path` | le domaine de `bounces.verp` quand il est activé, sinon celui de `from` | Le domaine où vont les rebonds, quand le fournisseur le réécrit. |
 
 ## Le plafond du fournisseur
 

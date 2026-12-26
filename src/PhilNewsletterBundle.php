@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Phil\NewsletterBundle;
 
 use Override;
+use Phil\NewsletterBundle\Application\Consents;
 use Phil\NewsletterBundle\Application\Content\RenderBudget;
 use Phil\NewsletterBundle\Application\Handler\NewsletterSchedule;
+use Phil\NewsletterBundle\Domain\ValueObject\ConsentEvidence;
 use Phil\NewsletterBundle\Domain\ValueObject\Site;
 use Phil\NewsletterBundle\Infrastructure\DependencyInjection\NewsletterServices;
 use Symfony\Component\Config\Definition\Builder\ArrayNodeDefinition;
@@ -20,7 +22,9 @@ use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigura
  * templates rendered in a sandbox, sending through Symfony Mailer at the pace of sender profiles, one-click
  * unsubscription, a preference center, bounces from an IMAP mailbox and from providers' webhooks, clicks counted in a
  * total by default, audience webhooks, and the send and list actions of `phil/automations`. A campaign is sent once
- * approved, under a send run that its circuit breaker pauses when transport failures, bounces or complaints climb.
+ * approved, under a send run that its circuit breaker pauses when transport failures, bounces or complaints climb,
+ * and that is paused before its first message when the SPF, DKIM or DMARC of its sender profile fails. Every message
+ * says who sends it, or is not sent, and each consent is kept as proof.
  *
  * ```yaml
  * phil_newsletter:
@@ -28,7 +32,11 @@ use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigura
  *     sites:
  *         default: { base_url: 'https://example.com' }
  *     profiles:
- *         default: { from: 'news@example.com', from_name: 'Example' }
+ *         default:
+ *             from: 'news@example.com'
+ *             from_name: 'Example'
+ *             identity: { name: 'Example Inc.', mailing_address: '1 Main Street, Montréal QC H2X 1Y4', contact: 'https://example.com/contact' }
+ *             authentication: { dkim_selectors: ['s1'] }
  * ```
  */
 final class PhilNewsletterBundle extends AbstractBundle
@@ -52,7 +60,7 @@ final class PhilNewsletterBundle extends AbstractBundle
                 ->booleanNode('check_mail_domain')->info("Whether the worker that sends the confirmation of a double opt-in asks the DNS that the address's domain receives mail first, and refuses the subscription when it does not; the request that subscribes never waits on the DNS.")->defaultTrue()->end()
                 ->scalarNode('site')->info('The site of a standalone application; an application that serves several replaces the CurrentSite service.')->defaultValue(Site::DEFAULT)->end()
                 ->arrayNode('sites')
-                    ->info("Each site's base address, written into the links of messages that workers send without a request.")
+                    ->info("Each site's base address, written into the links of messages that workers send without a request; a list of a site without one is refused.")
                     ->useAttributeAsKey('key')
                     ->arrayPrototype()
                         ->children()
@@ -83,6 +91,23 @@ final class PhilNewsletterBundle extends AbstractBundle
                             ->integerNode('daily_cap')->defaultNull()->min(1)->end()
                             ->integerNode('rate')->info('Messages per minute to one recipient domain.')->defaultValue(120)->min(1)->end()
                             ->arrayNode('domain_rates')->info('Messages per minute to the domains named, gmail.com: 60.')->useAttributeAsKey('domain')->integerPrototype()->min(1)->end()->end()
+                            ->arrayNode('identity')
+                                ->info('Who sends, as every commercial message must say (CASL); without it, the profile sends nothing.')
+                                ->children()
+                                    ->stringNode('name')->info('The name the sender does business under.')->isRequired()->cannotBeEmpty()->end()
+                                    ->stringNode('mailing_address')->info('Its mailing address.')->isRequired()->cannotBeEmpty()->end()
+                                    ->stringNode('contact')->info('A telephone number, an email address or a web address to reach it.')->isRequired()->cannotBeEmpty()->end()
+                                ->end()
+                            ->end()
+                            ->arrayNode('authentication')
+                                ->info('What the check before sending expects of the DNS of the domain of "from".')
+                                ->addDefaultsIfNotSet()
+                                ->children()
+                                    ->arrayNode('dkim_selectors')->info('The selectors the transport signs with, without ._domainkey; without one, the profile sends no campaign.')->scalarPrototype()->cannotBeEmpty()->end()->end()
+                                    ->arrayNode('spf_includes')->info("The domains the SPF record includes, such as a provider's.")->scalarPrototype()->cannotBeEmpty()->end()->end()
+                                    ->scalarNode('return_path')->info('The domain bounces go to; the domain of bounces.verp when it is on, else the domain of "from".')->defaultNull()->end()
+                                ->end()
+                            ->end()
                         ->end()
                     ->end()
                 ->end()
@@ -140,6 +165,19 @@ final class PhilNewsletterBundle extends AbstractBundle
                         ->end()
                     ->end()
                 ->end()
+                ->arrayNode('consent')
+                    ->info('The proof of the consents.')
+                    ->addDefaultsIfNotSet()
+                    ->children()
+                        ->stringNode('form_version')
+                            ->info('The version of the public pages kept with each consent: change it with their text or their template.')
+                            ->defaultValue('1')
+                            ->cannotBeEmpty()
+                            ->validate()->ifTrue(static fn (string $version): bool => mb_strlen($version, 'UTF-8') > ConsentEvidence::MAX_VERSION)->thenInvalid(\sprintf('The form version is a text of %d characters at most; %%s is not.', ConsentEvidence::MAX_VERSION))->end()
+                        ->end()
+                        ->integerNode('proof_years')->info('How many years the consents of an address are kept after their withdrawal.')->defaultValue(Consents::MIN_PROOF_YEARS)->min(Consents::MIN_PROOF_YEARS)->max(10)->end()
+                    ->end()
+                ->end()
                 ->arrayNode('webhooks')
                     ->info('Receivers of the audience events, signed by phil/standard-webhooks-bundle.')
                     ->useAttributeAsKey('name')
@@ -177,6 +215,16 @@ final class PhilNewsletterBundle extends AbstractBundle
                         ->floatNode('transport_failure_rate')->info('The share of attempts the mail transport refused.')->defaultValue(10.0)->min(0.0)->max(100.0)->end()
                         ->floatNode('bounce_rate')->info('The share of messages sent that bounced.')->defaultValue(5.0)->min(0.0)->max(100.0)->end()
                         ->floatNode('complaint_rate')->info('The share of messages sent reported as spam.')->defaultValue(0.3)->min(0.0)->max(100.0)->end()
+                    ->end()
+                ->end()
+                ->arrayNode('before_sending')
+                    ->info('Pauses the send run of a campaign before its first message when its sender profile may not send; an operator resumes it once that is fixed. A confirmation or a template sent on its own leaves, with a warning in the log. "before_sending: false" turns it off, all but the identity of the sender.')
+                    ->canBeDisabled()
+                    ->children()
+                        ->booleanNode('authentication')->info('Whether the SPF, DKIM and DMARC of the profile, read in the DNS, must pass and align; a confirmation or a template sent on its own only logs a warning.')->defaultTrue()->end()
+                        ->floatNode('complaint_rate')->info('The share of the recent messages of the profile reported as spam, in percent, past which it is blocked.')->defaultValue(0.3)->min(0.0)->max(100.0)->end()
+                        ->integerNode('complaint_minimum')->info('The recent messages sent before that share is read.')->defaultValue(100)->min(1)->end()
+                        ->integerNode('complaint_days')->info('How many days back the send runs are read.')->defaultValue(30)->min(1)->end()
                     ->end()
                 ->end()
             ->end();

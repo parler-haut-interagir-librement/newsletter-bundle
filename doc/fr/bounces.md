@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=bf5f402da0730a6c18785724452e47d8888c16041195bcddba01b11c7750997a -->
+<!-- phil-dev source-sha256=bbcffe52c343c2280aa018e26c741a2ca68897345a6f713c6b2e0900c35e4eb7 -->
 # Rebonds
 
 Un rebond change l'abonné dont il s'agit :
@@ -6,7 +6,7 @@ Un rebond change l'abonné dont il s'agit :
 | Rebond | Effet |
 |---|---|
 | Dur : boîte inexistante, domaine disparu | L'adresse est supprimée : `bounced`, plus jamais écrite |
-| Souple : boîte pleine, serveur occupé | Compté ; à `bounces.soft_threshold`, trois par défaut, l'adresse est supprimée ; un message livré remet le compte à zéro |
+| Souple : boîte pleine, serveur occupé, message refusé pour son contenu ou la réputation de l'expéditeur | Compté, une fois par message ; à `bounces.soft_threshold`, trois par défaut, l'adresse est supprimée ; un message que le transport accepte remet le compte à zéro |
 | Plainte : un rapport d'abus | L'adresse est supprimée : `complained` |
 | Une demande de départ | L'abonné est désinscrit |
 | Une réponse automatique, tout le reste | Rien |
@@ -15,9 +15,28 @@ Un message de la boîte des rebonds ne change un abonné que s'il nomme un envoi
 plus bas) ; un événement de fournisseur, publié sur un webhook signé, retrouve son envoi ou son abonné comme le dit la
 dernière section.
 
+Un serveur qui refuse un message pour l'instant est sollicité de nouveau, et chaque refus peut donner un avis : les avis
+d'un même message comptent une fois, comme un rapport de la boîte lu deux fois. Quand l'événement d'un fournisseur ne
+nomme aucun envoi, l'identifiant que le fournisseur donne au message les distingue. Les avis comptés sont gardés dans
+`phil_newsletter_soft_bounce` jusqu'à l'oubli de l'abonné.
+
+Le bundle sait que le transport a accepté un message, pas qu'il a été livré : la plupart des fournisseurs l'acceptent,
+puis rapportent son échec des minutes ou des heures plus tard. Une boîte pleine pendant des mois peut donc ne jamais
+atteindre le seuil.
+
 Une adresse supprimée est gardée dans `phil_newsletter_suppression` comme un HMAC du site et de l'adresse sous la clé du
 bundle : elle survit à l'effacement de l'abonné sans garder l'adresse. Chaque changement est annoncé par un événement
 `AudienceChanged`, `bounced` ou `complained`.
+
+Elle est gardée avec sa première cause, une `SuppressionReason` que lit `SuppressionRepository::reason()`, pour répondre
+à la personne qui ne reçoit plus rien :
+
+| `SuppressionReason` | Cause |
+|---|---|
+| `bounced` | L'adresse a refusé un message pour de bon |
+| `provider_bounced` | Le fournisseur a gardé le message : l'adresse est sur sa propre liste de suppression, depuis un échec antérieur. Retirez-la là aussi avant de lui écrire de nouveau |
+| `soft_bounces` | L'adresse a atteint `bounces.soft_threshold` |
+| `complained` | La personne a signalé un message comme pourriel |
 
 ## La boîte des rebonds
 
@@ -27,6 +46,12 @@ certificat vérifié, lit chaque message non lu sans le marquer, le remet à `ph
 livraison, rapports d'abus, rebonds écrits en texte, réponses automatiques —, puis le marque comme lu, ou supprimé avec
 `delete: true`. Un message laissé à la revue est marqué lu et `\Flagged`, jamais supprimé, pour qu'un opérateur le
 trouve dans le dossier. Chaque ligne et chaque message lu est borné.
+
+Avec `delete: true`, seuls les messages traités par cette lecture sont effacés, par `UID EXPUNGE`, sur un serveur qui
+annonce `UIDPLUS` ou `IMAP4rev2`, comme presque tous. Un autre serveur ne sait qu'effacer tous les messages marqués
+supprimés dans le dossier, y compris ceux qu'un autre client de courriel a marqués : **donnez aux rebonds un dossier à
+eux**. Une lecture interrompue laisse les messages qu'elle a traités marqués `\Deleted` ; ils sont lus, donc aucune
+lecture suivante ne les traite de nouveau, ni ne les efface.
 
 Le client ne parle que le TLS implicite, sur le port 993 par défaut, comme le recommande la RFC 8314 : la connexion est
 chiffrée dès son premier octet, et rien n'est jamais envoyé en clair. Il ne parle pas STARTTLS sur le port 143, qu'un
@@ -47,6 +72,12 @@ message que le parseur ne reconnaît pas — un pourriel envoyé à l'adresse de
 personne — est ignoré : marqué lu, ou supprimé avec `delete: true`, comme un rapport traité. Activez `bounces.verp` avec
 `bounces.imap` : le bundle accepte la boîte sans lui, et `phil:newsletter:fetch-bounces` avertit alors que ses rapports
 ne changent aucun abonné.
+
+Un serveur qui remet un message à un destinataire et le refuse à un autre dit les deux dans un seul rapport. Quand les
+résultats d'un rapport diffèrent, seul compte ce qu'il dit de l'abonné de l'envoi, par son destinataire final ou
+d'origine : remis, rien ne change ; retardé ou refusé, ce résultat s'applique. Un rapport qui ne nomme pas l'abonné, qui
+le nomme avec deux résultats, ou qu'a tranché une règle de `phil/bounce-parser`, qui lit tout le message, est laissé à
+la revue.
 
 ## Les webhooks des fournisseurs
 
@@ -91,9 +122,37 @@ Un nom seul est aussi accepté, sous la forme `remote_event_consumers: mail_prov
 
 | Événement | Effet |
 |---|---|
-| `bounce`, `dropped` | Rebond dur |
+| `bounce`, `dropped` | Selon le type que donne le fournisseur, ci-dessous |
 | `deferred` | Rebond souple |
 | `spam` | Plainte |
 | `unsubscribe` | Une demande de départ |
+
+Symfony fait un même événement d'une boîte qui n'existe pas et d'un message refusé pour son contenu. Le type est lu dans
+la charge du fournisseur, par `ProviderBounce` de `phil/bounce-parser` : ce qui peut passer est un rebond souple, un
+échec définitif ou **d'un type inconnu** est un rebond dur, et une réponse automatique ne change rien. Quel que soit le
+nom que lui donne le fournisseur, un état 4.x.x ou 5.7.x peut passer. Une personne que le fournisseur tient pour
+désabonnée — le code 606 de Mailgun — est désinscrite, et son adresse n'est pas supprimée : elle peut s'abonner de
+nouveau.
+
+| Pont | Passager | Définitif | Autre |
+|---|---|---|---|
+| Postmark | `Transient`, `SoftBounce`, `DnsError`, `Blocked`, `SpamNotification`, `VirusNotification`, `DMARCPolicy`, `SMTPApiError`, `TemplateRenderingFailed` | `HardBounce`, `BadEmailAddress`, `ManuallyDeactivated`, `Unknown`, `Unconfirmed` | `Unsubscribe` : désabonnement ; `AutoResponder`, `AddressChange`, `ChallengeVerification`, `Subscribe`, `OpenRelayTest`, `InboundError` : rien |
+| Mailgun | code 625 (liste de mauvaise qualité) ; `rejected` | les autres codes, et 605 (déjà rebondie) | 606 : désabonnement ; 607 : plainte |
+| SendGrid | type `blocked` ; classé `Technical`, `Content`, `Reputation`, `Frequency/Volume`, `Mailbox Unavailable` ; abandonné pour son en-tête, son gabarit, son domaine ou `Expired` | `Invalid Address`, `Unclassified` ; abandonné pour `Bounced Address` ou `Invalid` | `Unsubscribed Address`, `Group Unsubscribe` : désabonnement ; `Spam Reporting Address` : plainte |
+| Brevo | `soft_bounce`, `blocked`, `error` | `hard_bounce`, `invalid_email` | `blocked` pour une personne désabonnée : désabonnement |
+| Mailjet | `hard_bounce` faux ; `content`, `spam`, `policy issue`, `system` ; `quota exceeded`, `greylisted`, `relay/access denied`, `duplicate in campaign` | les autres erreurs avec `hard_bounce` vrai ; `preblocked`, `blacklisted` | `spam reporter` : plainte |
+| Resend | `Transient` ; une boîte pleine, un message trop gros, un contenu refusé ; `email.failed` pour le quota, la clé ou le domaine du compte | `Permanent`, `Undetermined`, `email.suppressed`, un autre `email.failed` | |
+| Mailchimp | `soft_bounce` | `hard_bounce`, `reject` | |
+| MailerSend | `activity.soft_bounced` | `activity.hard_bounced` | |
+| AhaSend | | `message.bounced`, `message.failed`, `message.suppressed` | |
+| Azure | `Quarantined`, `FilteredSpam` | `Bounced`, `Suppressed`, `Failed` | |
+| Mailomat | `not_accepted` quand le compte n'a plus de courriels à envoyer | `failure_perm`, un autre `not_accepted` | |
+| Mailtrap | `soft bounce`, `suspension` (le compte a atteint sa limite) ; catégorie `spam` ou `greylisting` | `bounce`, `reject` | `reject` pour un désabonnement : désabonnement ; pour du pourriel : plainte |
+| Scaleway | | `email_mailbox_not_found`, `email_dropped`, `email_blocklisted` | |
+| Sweego | `soft-bounce` | `hard_bounce` | |
+| TurboSMTP | | `bounced`, `dropped` | `dropped` pour un destinataire désabonné : désabonnement ; pour un destinataire qui s'est plaint : plainte |
+
+Un pont que Symfony livre sans convertisseur d'événements, ou un pont propre à l'application, donne des types inconnus :
+ses événements `bounce` et `dropped` sont des rebonds durs, sauf si leur raison contient un état qui peut passer.
 
 L'envoi est retrouvé par la métadonnée que le bundle a posée sur chaque message, sinon l'abonné par l'adresse.

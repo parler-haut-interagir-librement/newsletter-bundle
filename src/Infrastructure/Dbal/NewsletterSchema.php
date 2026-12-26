@@ -38,6 +38,9 @@ final class NewsletterSchema
 
     public const string CAMPAIGNS = 'phil_newsletter_campaign';
 
+    /** Who edited each campaign, whom the four-eyes rule refuses as its approver. */
+    public const string CAMPAIGN_EDITORS = 'phil_newsletter_campaign_editor';
+
     public const string LINKS = 'phil_newsletter_link';
 
     public const string DELIVERIES = 'phil_newsletter_delivery';
@@ -54,12 +57,17 @@ final class NewsletterSchema
 
     public const string SEND_RUNS = 'phil_newsletter_send_run';
 
+    public const string CONSENTS = 'phil_newsletter_consent';
+
+    /** The soft bounces already counted, so that a notice received again counts once. */
+    public const string SOFT_BOUNCES = 'phil_newsletter_soft_bounce';
+
     /**
      * The columns that compare byte by byte on MySQL and MariaDB.
      */
-    public const array BINARY_COLUMNS = ['id', 'site', 'list_key', 'email_key', 'external_id', 'subscriber_id', 'list_id', 'campaign_id', 'url_hash', 'template_key', 'email_hash', 'run_id'];
+    public const array BINARY_COLUMNS = ['id', 'site', 'list_key', 'email_key', 'external_id', 'subscriber_id', 'list_id', 'campaign_id', 'url_hash', 'template_key', 'email_hash', 'run_id', 'notice_hash', 'pending_external_id', 'editor'];
 
-    public const array TABLES = [self::LISTS, self::SUBSCRIBERS, self::MEMBERSHIPS, self::CAMPAIGNS, self::LINKS, self::DELIVERIES, self::TEMPLATES, self::CLICKS, self::RECIPIENT_CLICKS, self::REASONS, self::SUPPRESSIONS, self::SEND_RUNS];
+    public const array TABLES = [self::LISTS, self::SUBSCRIBERS, self::MEMBERSHIPS, self::CAMPAIGNS, self::LINKS, self::DELIVERIES, self::TEMPLATES, self::CLICKS, self::RECIPIENT_CLICKS, self::REASONS, self::SUPPRESSIONS, self::SEND_RUNS, self::CONSENTS, self::SOFT_BOUNCES, self::CAMPAIGN_EDITORS];
 
     /**
      * Adds the tables the schema lacks, and the columns and indexes its tables of the newsletter lack: a column that a
@@ -115,14 +123,16 @@ final class NewsletterSchema
             ], ['id'], [['external_id']], [['site', 'email_key']]),
             self::table(self::MEMBERSHIPS, [
                 self::key('subscriber_id', 36, $binary), self::key('list_id', 36, $binary), self::string('status', 16, false, $binary), self::column('changed_at', Types::BIGINT),
-                self::column('confirmation_sent_at', Types::BIGINT, true),
+                self::column('confirmation_sent_at', Types::BIGINT, true), self::string('pending_external_id', 191, true, $binary),
             ], ['subscriber_id', 'list_id'], [['list_id', 'status', 'subscriber_id']]),
             self::table(self::CAMPAIGNS, [
                 self::key('id', 36, $binary), self::string('site', 64, false, $binary), self::string('list_id', 36, false, $binary), self::string('subject', 200, false, $binary), self::column('body', Types::TEXT),
                 self::string('preheader', 255, false, $binary), self::string('segment', 64, true, $binary), self::string('template', 64, true, $binary), self::string('sender_profile', 64, true, $binary),
                 self::string('click_tracking', 16, false, $binary), self::string('status', 16, false, $binary), self::column('scheduled_at', Types::BIGINT, true), self::column('sent_at', Types::BIGINT, true),
                 self::string('author', 191, true, $binary), self::string('approved_by', 191, true, $binary), self::column('approved_at', Types::BIGINT, true),
+                self::string('approved_layout', 64, true, $binary),
             ], ['id'], [['status', 'scheduled_at']]),
+            self::table(self::CAMPAIGN_EDITORS, [self::key('campaign_id', 36, $binary), self::key('editor', 191, $binary)], ['campaign_id', 'editor']),
             self::table(self::LINKS, [
                 self::key('campaign_id', 36, $binary), self::column('link_index', Types::INTEGER), self::string('url_hash', 64, false, $binary), self::column('url', Types::TEXT),
             ], ['campaign_id', 'link_index'], unique: [['campaign_id', 'url_hash']]),
@@ -152,7 +162,15 @@ final class NewsletterSchema
                 self::column('skipped', Types::INTEGER), self::column('bounced', Types::INTEGER), self::column('complained', Types::INTEGER), self::column('base_sent', Types::INTEGER),
                 self::column('base_failed', Types::INTEGER), self::column('base_bounced', Types::INTEGER), self::column('base_complained', Types::INTEGER), self::column('started_at', Types::BIGINT),
                 self::column('queued_at', Types::BIGINT, true), self::column('paused_at', Types::BIGINT, true), self::column('ended_at', Types::BIGINT, true),
+                self::string('sender_profile', 64, true, $binary), self::column('layout', Types::TEXT, true), self::column('asked_at', Types::BIGINT, true),
             ], ['id'], unique: [['campaign_id', 'run_number']]),
+            self::table(self::SOFT_BOUNCES, [self::key('subscriber_id', 36, $binary), self::key('notice_hash', 64, $binary)], ['subscriber_id', 'notice_hash']),
+            self::table(self::CONSENTS, [
+                self::key('id', 36, $binary), self::string('site', 64, false, $binary), self::string('email_hash', 64, false, $binary), self::string('list_id', 36, false, $binary),
+                self::string('act', 16, false, $binary), self::string('source', 16, false, $binary), self::column('wording', Types::TEXT, true), self::string('form_version', 64, true, $binary),
+                self::string('implied', 32, true, $binary),
+                self::column('recorded_at', Types::BIGINT),
+            ], ['id'], [['site', 'email_hash', 'list_id', 'recorded_at'], ['act', 'recorded_at']]),
         ];
     }
 

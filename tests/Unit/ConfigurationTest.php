@@ -36,12 +36,43 @@ final class ConfigurationTest extends TestCase
             ],
             'rate_limiter_storage' => 'cache.rate_limiter',
             'subscription' => ['rate_limit' => ['enabled' => true, 'per_ip' => ['limit' => 10, 'interval' => '1 hour'], 'per_address' => ['limit' => 5, 'interval' => '1 hour'], 'resend_delay' => '5 minutes']],
+            'consent' => ['form_version' => '1', 'proof_years' => 3],
             'webhooks' => [],
             'render_budget' => ['max_value_bytes' => 1_048_576, 'max_total_bytes' => 16_777_216, 'max_loop_items' => 10_000],
             'preview_role' => 'ROLE_ADMIN',
             'approval' => ['required' => true, 'role' => 'ROLE_NEWSLETTER_APPROVER', 'four_eyes' => false],
             'circuit_breaker' => ['enabled' => true, 'minimum' => 100, 'transport_failure_rate' => 10.0, 'bounce_rate' => 5.0, 'complaint_rate' => 0.3],
+            'before_sending' => ['enabled' => true, 'authentication' => true, 'complaint_rate' => 0.3, 'complaint_minimum' => 100, 'complaint_days' => 30],
         ], $this->process([]));
+    }
+
+    public function testTheCheckBeforeSendingIsTurnedOffExplicitlyAndItsValuesAreBounded(): void
+    {
+        self::assertSame(['enabled' => false, 'authentication' => true, 'complaint_rate' => 0.3, 'complaint_minimum' => 100, 'complaint_days' => 30], $this->process(['before_sending' => false])['before_sending']);
+        $lowest = ['authentication' => false, 'complaint_rate' => 0.0, 'complaint_minimum' => 1, 'complaint_days' => 1];
+        self::assertSame($lowest + ['enabled' => true], $this->process(['before_sending' => $lowest])['before_sending']);
+
+        foreach (['complaint_rate' => [-0.1, 100.1], 'complaint_minimum' => [0], 'complaint_days' => [0]] as $option => $values) {
+            foreach ($values as $value) {
+                try {
+                    $this->process(['before_sending' => [$option => $value]]);
+                    self::fail('An invalid limit was accepted.');
+                } catch (InvalidConfigurationException $invalidConfigurationException) {
+                    self::assertStringContainsString('before_sending.'.$option, $invalidConfigurationException->getMessage());
+                }
+            }
+        }
+
+        self::assertSame(['complaint_rate' => 100.0, 'enabled' => true, 'authentication' => true, 'complaint_minimum' => 100, 'complaint_days' => 30], $this->process(['before_sending' => ['complaint_rate' => 100.0]])['before_sending']);
+
+        foreach (['dkim_selectors', 'spf_includes'] as $names) {
+            try {
+                $this->process(['profiles' => ['news' => ['from' => 'news@example.com', 'authentication' => [$names => ['']]]]]);
+                self::fail('An empty name was accepted.');
+            } catch (InvalidConfigurationException $invalidConfigurationException) {
+                self::assertStringContainsString($names, $invalidConfigurationException->getMessage());
+            }
+        }
     }
 
     public function testTheCircuitBreakerIsTurnedOffExplicitlyAndItsRatesArePercentages(): void
@@ -79,6 +110,41 @@ final class ConfigurationTest extends TestCase
         }
     }
 
+    public function testTheProofOfAConsentIsKeptThreeToTenYears(): void
+    {
+        self::assertSame(['form_version' => '2026-12', 'proof_years' => 10], $this->process(['consent' => ['form_version' => '2026-12', 'proof_years' => 10]])['consent']);
+        self::assertSame(['form_version' => str_repeat('é', 64), 'proof_years' => 3], $this->process(['consent' => ['form_version' => str_repeat('é', 64)]])['consent']);
+
+        foreach ([['proof_years' => 2], ['proof_years' => 11], ['form_version' => ''], ['form_version' => str_repeat('v', 65)]] as $refused) {
+            try {
+                $this->process(['consent' => $refused]);
+                self::fail('Accepted: '.json_encode($refused));
+            } catch (InvalidConfigurationException $invalidConfigurationException) {
+                self::assertStringContainsString('phil_newsletter.consent.'.array_key_first($refused), $invalidConfigurationException->getMessage());
+            }
+        }
+    }
+
+    public function testTheIdentityOfAProfileIsWhole(): void
+    {
+        $identity = ['name' => 'News Inc.', 'mailing_address' => '1 Main Street', 'contact' => 'news@example.com'];
+        $profiles = $this->process(['profiles' => ['news' => ['from' => 'news@example.com', 'identity' => $identity]]])['profiles'];
+        self::assertIsArray($profiles);
+        self::assertIsArray($profiles['news']);
+        self::assertSame($identity, $profiles['news']['identity']);
+
+        foreach (array_keys($identity) as $part) {
+            foreach ([array_diff_key($identity, [$part => true]), [$part => ''] + $identity] as $refused) {
+                try {
+                    $this->process(['profiles' => ['news' => ['from' => 'news@example.com', 'identity' => $refused]]]);
+                    self::fail('An identity without its '.$part.' was accepted.');
+                } catch (InvalidConfigurationException $invalidConfigurationException) {
+                    self::assertStringContainsString($part, $invalidConfigurationException->getMessage());
+                }
+            }
+        }
+    }
+
     public function testTheLowestValuesOfTheCircuitBreakerAreAccepted(): void
     {
         $breaker = $this->process(['circuit_breaker' => ['minimum' => 1, 'transport_failure_rate' => 0.0, 'bounce_rate' => 0.0, 'complaint_rate' => 0.0]])['circuit_breaker'];
@@ -101,6 +167,7 @@ final class ConfigurationTest extends TestCase
             'daily_cap' => null,
             'rate' => 120,
             'domain_rates' => [],
+            'authentication' => ['dkim_selectors' => [], 'spf_includes' => [], 'return_path' => null],
         ], $profiles['news'] ?? null);
     }
 

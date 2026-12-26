@@ -1,14 +1,15 @@
-<!-- phil-dev source-sha256=eb2613237a2903e1709bbeaa39ff41dc5c4c876968347f92f441cd59a0937d08 -->
+<!-- phil-dev source-sha256=ac4052886321d6a217d633279c2f88aba44d0ee6f363d38b41e26549fc170ffb -->
 # Référence
 
 Chaque classe du bundle, avec son rôle.
 
 | Type | Sorte | Rôle |
 |---|---|---|
-| `Phil\NewsletterBundle\Application\ApprovalPolicy` | `final readonly class` | Si une campagne n'est envoyée qu'une fois approuvée, le rôle qui l'approuve, et si son approbateur doit être quelqu'un d'autre que son auteur |
+| `Phil\NewsletterBundle\Application\ApprovalPolicy` | `final readonly class` | Si une campagne n'est envoyée qu'une fois approuvée, le rôle qui l'approuve, et si son approbateur doit être quelqu'un qui ne l'a ni écrite ni modifiée |
 | `Phil\NewsletterBundle\Application\Bounces\BounceHandler` | `final readonly class` | Ce qu'un rebond fait à l'abonné dont il s'agit, qu'il soit revenu dans la boîte des rebonds — lue par `phil/bounce-parser` |
 | `Phil\NewsletterBundle\Application\Bounces\BounceOutcome` | enum | Ce qu'un rebond a fait à un abonné |
 | `Phil\NewsletterBundle\Application\Campaigns` | `final readonly class` | Approuver une campagne, l'envoyer maintenant ou plus tard sous une exécution d'envoi, l'annuler, et ce qu'elle a donné |
+| `Phil\NewsletterBundle\Application\Consents` | `final readonly class` | La preuve des consentements : l'historique d'une adresse, et la suppression des historiques devenus inutiles |
 | `Phil\NewsletterBundle\Application\Content\BudgetedExpression` | `final class` | Une expression dont la valeur passe par `RenderBudget::charge()` ou `RenderBudget::iterate()` quand elle est calculée |
 | `Phil\NewsletterBundle\Application\Content\ContentRenderer` | `final readonly class` | Transforme ce qu'un éditeur a écrit en message |
 | `Phil\NewsletterBundle\Application\Content\LinkRewriter` | `final readonly class` | Réécrit les liens du corps d'un message pour le suivi des clics |
@@ -28,11 +29,15 @@ Chaque classe du bundle, avec son rôle.
 | `Phil\NewsletterBundle\Application\Event\CampaignApproved` | `final readonly class` | Une campagne a été approuvée pour l'envoi, une fois sauvegardée |
 | `Phil\NewsletterBundle\Application\Event\LinkClicked` | `final readonly class` | Un abonné a cliqué sur un lien d'une campagne qui compte les clics par destinataire |
 | `Phil\NewsletterBundle\Application\Event\SendRunCompleted` | `final readonly class` | Chaque message qu'une exécution d'envoi a mis en file a été envoyé ou ignoré, une fois sauvegardée |
-| `Phil\NewsletterBundle\Application\Event\SendRunPaused` | `final readonly class` | Une exécution d'envoi a été mise en pause, par son disjoncteur ou par un opérateur, une fois sauvegardée |
+| `Phil\NewsletterBundle\Application\Event\SendRunPaused` | `final readonly class` | Une exécution d'envoi a été mise en pause, par le contrôle avant envoi, son disjoncteur ou un opérateur, une fois sauvegardée |
 | `Phil\NewsletterBundle\Application\Event\SendRunResumed` | `final readonly class` | Un opérateur a repris une exécution d'envoi en pause, une fois sauvegardée |
 | `Phil\NewsletterBundle\Application\Exception\ApprovalRefused` | `final class` | Une approbation de campagne que l'utilisateur courant n'a pas le droit de donner |
 | `Phil\NewsletterBundle\Application\Exception\LinkRefused` | `final class` | Un lien de l'infolettre qu'elle n'a pas signé, qui est pour autre chose, ou qui a expiré |
+| `Phil\NewsletterBundle\Application\Exception\MailNotSent` | `final class` | Un message que le transport a refusé, que Messenger réessaie, sans les mots du serveur, qui peuvent citer l'adresse |
 | `Phil\NewsletterBundle\Application\Exception\NotFound` | `final class` | Une liste, un abonné, une campagne ou un gabarit qui n'existe pas |
+| `Phil\NewsletterBundle\Application\Exception\SenderNotIdentified` | `final class` | Un message qui n'est pas envoyé, parce que son profil d'expéditeur ne dit pas qui l'envoie |
+| `Phil\NewsletterBundle\Application\Exception\SendingBlocked` | `final class` | Une exécution d'envoi qui n'est pas reprise, parce que les destinataires ne se fieraient pas aux courriels de son profil d'expéditeur |
+| `Phil\NewsletterBundle\Application\Exception\SiteWithoutBaseUrl` | `final class` | Un site sans `base_url`, dont les messages n'auraient aucune adresse à lui où mener |
 | `Phil\NewsletterBundle\Application\Exception\SubscriptionRefused` | `final class` | Une adresse que l'infolettre refuse |
 | `Phil\NewsletterBundle\Application\Exception\WebhookNotDelivered` | `final class` | Un webhook d'audience que le récepteur n'a pas accepté |
 | `Phil\NewsletterBundle\Application\Handler\DeliverAudienceWebhookHandler` | `final readonly class` | Envoie un événement d'audience à un récepteur configuré, comme une livraison Standard Webhooks |
@@ -52,15 +57,19 @@ Chaque classe du bundle, avec son rôle.
 | `Phil\NewsletterBundle\Application\NewsletterKey` | `final class` | La clé de l'infolettre, vérifiée, et les clés qui en sont dérivées à l'exécution pour les étiquettes VERP et les empreintes de suppression |
 | `Phil\NewsletterBundle\Application\NewsletterUrls` | `final readonly class` | Les adresses absolues des pages de l'infolettre, écrites dans les messages qu'un *worker* envoie sans requête |
 | `Phil\NewsletterBundle\Application\SendRuns` | `final readonly class` | Les exécutions d'envoi des campagnes : une par tentative d'envoi, ses comptes à mesure que ses messages partent, et son disjoncteur |
+| `Phil\NewsletterBundle\Application\Sending\AuthenticationWarning` | `final readonly class` | Journalise un avertissement, une fois par jour et par profil, quand un message hors campagne part avec un SPF, un DKIM ou un DMARC en échec |
 | `Phil\NewsletterBundle\Application\Sending\MessageComposer` | `final readonly class` | Construit le courriel d'un envoi |
 | `Phil\NewsletterBundle\Application\Sending\SenderProfile` | `final readonly class` | Qui envoie un message et comment il part |
 | `Phil\NewsletterBundle\Application\Sending\SenderProfiles` | `final readonly class` | Les profils d'expéditeur de la configuration, par nom, et celui qu'utilise une liste ou une campagne sans profil propre |
+| `Phil\NewsletterBundle\Application\Sending\SendingCheck` | `final readonly class` | Si un profil d'expéditeur peut démarrer une campagne : son SPF, son DKIM et son DMARC, et la part de ses messages récents signalés comme pourriel |
+| `Phil\NewsletterBundle\Application\Sending\SendingVerdict` | `final readonly class` | Ce que le contrôle avant envoi a trouvé pour un profil d'expéditeur |
 | `Phil\NewsletterBundle\Application\SignedLink` | `final readonly class` | Ce que dit un lien signé, une fois sa signature vérifiée |
 | `Phil\NewsletterBundle\Application\SignedLinks` | `final readonly class` | Les liens des messages et des pages de l'infolettre — confirmation, désinscription, préférences, clic —, signés pour que personne ne puisse en faire un pour un autre abonné |
 | `Phil\NewsletterBundle\Application\SubscribeOutcome` | enum | Ce qu'a fait un abonnement |
 | `Phil\NewsletterBundle\Application\Subscriptions` | `final readonly class` | S'abonner, confirmer, partir, se mettre en pause et oublier |
 | `Phil\NewsletterBundle\Application\Tracking\ClickTracker` | `final readonly class` | Suit le lien suivi d'un message |
 | `Phil\NewsletterBundle\Domain\Contract\CampaignRepository` | interface | Où sont gardées les campagnes, et les liens que suivent leurs messages |
+| `Phil\NewsletterBundle\Domain\Contract\ConsentRepository` | interface | Où est gardée la preuve des consentements |
 | `Phil\NewsletterBundle\Domain\Contract\DeliveryRepository` | interface | Où sont gardés les envois |
 | `Phil\NewsletterBundle\Domain\Contract\EngagementRepository` | interface | Où sont comptés les clics et les raisons de partir |
 | `Phil\NewsletterBundle\Domain\Contract\MailingListRepository` | interface | Où sont gardées les listes |
@@ -71,6 +80,9 @@ Chaque classe du bundle, avec son rôle.
 | `Phil\NewsletterBundle\Domain\Enum\AudienceEventType` | enum | Ce qui est arrivé à un abonné, pour les écouteurs, les automatisations et les webhooks sortants |
 | `Phil\NewsletterBundle\Domain\Enum\CampaignStatus` | enum | Où en est une campagne |
 | `Phil\NewsletterBundle\Domain\Enum\ClickTracking` | enum | Comment sont comptés les clics d'une campagne |
+| `Phil\NewsletterBundle\Domain\Enum\ConsentAct` | enum | Ce qu'une personne a fait de son consentement : demandé, donné, retiré |
+| `Phil\NewsletterBundle\Domain\Enum\ConsentSource` | enum | D'où vient un consentement |
+| `Phil\NewsletterBundle\Domain\Enum\ImpliedConsent` | enum | Pourquoi un consentement est tacite, quand aucun texte n'a été montré |
 | `Phil\NewsletterBundle\Domain\Enum\DeliveryStatus` | enum | Ce qu'il est advenu d'un message à un abonné |
 | `Phil\NewsletterBundle\Domain\Enum\LinkPurpose` | enum | À quoi sert un lien signé de l'infolettre |
 | `Phil\NewsletterBundle\Domain\Enum\MembershipStatus` | enum | La place d'un abonné sur une liste : `pending`, `active`, `unsubscribed`, ou `refused` quand le domaine ne reçoit aucun courriel |
@@ -78,6 +90,7 @@ Chaque classe du bundle, avec son rôle.
 | `Phil\NewsletterBundle\Domain\Enum\SendRunCounter` | enum | Ce qu'une exécution d'envoi compte à mesure que ses messages partent |
 | `Phil\NewsletterBundle\Domain\Enum\SendRunStatus` | enum | Où en est une exécution d'envoi |
 | `Phil\NewsletterBundle\Domain\Enum\SubscriberStatus` | enum | Ce qu'est un abonné pour l'infolettre du site dans son ensemble |
+| `Phil\NewsletterBundle\Domain\Enum\SuppressionReason` | enum | Pourquoi une adresse n'est plus jamais écrite |
 | `Phil\NewsletterBundle\Domain\Enum\UnsubscribeReason` | enum | Pourquoi quelqu'un est parti, comme il l'a choisi, gardé sans rien qui le nomme |
 | `Phil\NewsletterBundle\Domain\Exception\InvalidNewsletterValue` | `final class` | Une valeur que l'infolettre refuse |
 | `Phil\NewsletterBundle\Domain\Exception\NewsletterException` | interface | Toute exception du bundle |
@@ -90,6 +103,11 @@ Chaque classe du bundle, avec son rôle.
 | `Phil\NewsletterBundle\Domain\Model\Template` | `final class` | Un gabarit qu'un administrateur ou un membre a écrit |
 | `Phil\NewsletterBundle\Domain\ValueObject\BreakerPolicy` | `final readonly class` | Quand le disjoncteur d'une exécution d'envoi la met en pause |
 | `Phil\NewsletterBundle\Domain\ValueObject\CampaignApproval` | `final readonly class` | Qui a approuvé une campagne pour l'envoi, et quand |
+| `Phil\NewsletterBundle\Domain\ValueObject\ComplaintLimit` | `final readonly class` | La part de ses messages récents qu'un profil d'expéditeur peut voir signalée comme pourriel et démarrer quand même une campagne |
+| `Phil\NewsletterBundle\Domain\ValueObject\ConsentEvidence` | `final readonly class` | La provenance d'un consentement, le texte accepté ou le motif du consentement tacite, et la version de son formulaire |
+| `Phil\NewsletterBundle\Domain\ValueObject\ConsentRecord` | `final readonly class` | Un changement du consentement d'une adresse à recevoir une liste |
+| `Phil\NewsletterBundle\Domain\ValueObject\Layout` | `final readonly class` | La mise en page avec laquelle part une campagne, telle qu'elle est quand elle est lue |
+| `Phil\NewsletterBundle\Domain\ValueObject\SenderIdentity` | `final readonly class` | Qui envoie : le nom, l'adresse postale et un moyen de le joindre |
 | `Phil\NewsletterBundle\Domain\ValueObject\SendWindow` | `final readonly class` | Les heures d'envoi d'un profil d'expéditeur |
 | `Phil\NewsletterBundle\Domain\ValueObject\Site` | `final readonly class` | Le site auquel appartient une liste, un abonné, une campagne ou un gabarit |
 | `Phil\NewsletterBundle\Infrastructure\Automations\AudienceTrigger` | `final readonly class` | Les déclencheurs `newsletter.subscribed`, `newsletter.confirmed`, `newsletter.unsubscribed`, `newsletter.paused` et `newsletter.resumed` |
@@ -99,7 +117,9 @@ Chaque classe du bundle, avec son rôle.
 | `Phil\NewsletterBundle\Infrastructure\Automations\SubscribeAction` | `final readonly class` | L'action `newsletter.subscribe` |
 | `Phil\NewsletterBundle\Infrastructure\Automations\UnsubscribeAction` | `final readonly class` | L'action `newsletter.unsubscribe` |
 | `Phil\NewsletterBundle\Infrastructure\Console\FetchBouncesCommand` | `final readonly class` | Lit la boîte des rebonds tout de suite, comme le fait la planification toutes les cinq minutes |
+| `Phil\NewsletterBundle\Infrastructure\Console\PurgeConsentsCommand` | `final readonly class` | Supprime les historiques de consentement retirés depuis plus de `consent.proof_years` |
 | `Phil\NewsletterBundle\Infrastructure\Dbal\DbalCampaignRepository` | `final readonly class` | Les campagnes dans la table `phil_newsletter_campaign`, les liens qu'elles suivent dans `phil_newsletter_link` |
+| `Phil\NewsletterBundle\Infrastructure\Dbal\DbalConsentRepository` | `final readonly class` | La preuve des consentements dans la table `phil_newsletter_consent`, l'adresse sous forme de HMAC-SHA256 |
 | `Phil\NewsletterBundle\Infrastructure\Dbal\DbalDeliveryRepository` | `final readonly class` | Les envois dans la table `phil_newsletter_delivery`, chacun créé une fois par une insertion qui laisse en paix une ligne du même identifiant |
 | `Phil\NewsletterBundle\Infrastructure\Dbal\DbalEngagementRepository` | `final readonly class` | Les clics dans `phil_newsletter_click` (un total par lien) et `phil_newsletter_recipient_click` (par destinataire, quand une campagne l'a choisi), les raisons de partir dans `phil_newsletter_unsubscribe_reason`, un total par site, liste, raison et jour UTC |
 | `Phil\NewsletterBundle\Infrastructure\Dbal\DbalMailingListRepository` | `final readonly class` | Les listes dans la table `phil_newsletter_list` |
@@ -115,8 +135,9 @@ Chaque classe du bundle, avec son rôle.
 | `Phil\NewsletterBundle\Infrastructure\Http\PreviewController` | `final readonly class` | L'aperçu de l'éditeur Markdown |
 | `Phil\NewsletterBundle\Infrastructure\Http\SubscriptionController` | `final readonly class` | Les pages publiques de l'infolettre |
 | `Phil\NewsletterBundle\Infrastructure\Imap\Exception\ImapFailed` | `final class` | Le serveur IMAP n'a pas pu être joint, a refusé une commande, ou a répondu hors du protocole ou des limites |
-| `Phil\NewsletterBundle\Infrastructure\Imap\ImapBounceMailbox` | `final readonly class` | La boîte des rebonds sur un serveur IMAP |
+| `Phil\NewsletterBundle\Infrastructure\Imap\ImapBounceMailbox` | `final class` | La boîte des rebonds sur un serveur IMAP |
 | `Phil\NewsletterBundle\Infrastructure\Imap\ImapClient` | `final class` | Les quelques commandes IMAP4rev1 qu'exige une boîte de rebonds, sur un flux que l'appelant ouvre |
+| `Phil\NewsletterBundle\Infrastructure\Monitoring\SendRunsHealthCheck` | `final readonly class` | Le contrôle de santé `newsletter` de `phil/monitoring-bundle` : les exécutions d'envoi mises en pause automatiquement |
 | `Phil\NewsletterBundle\Infrastructure\Privacy\NewsletterPrivacy` | `final readonly class` | La part de l'infolettre dans une demande d'accès ou d'effacement de `phil/privacy-bundle`, la personne concernée étant l'identifiant externe que l'application a donné à ses abonnés, sur chaque site |
 | `Phil\NewsletterBundle\Infrastructure\RateLimiter\RateLimiterSendThrottle` | `final readonly class` | Le rythme d'envoi sur le limiteur de débit de Symfony |
 | `Phil\NewsletterBundle\Infrastructure\RateLimiter\SubscriptionRateLimiter` | `final readonly class` | Les limites du formulaire d'abonnement, par client et par adresse saisie, et le délai entre deux confirmations, sur le limiteur de débit de Symfony |

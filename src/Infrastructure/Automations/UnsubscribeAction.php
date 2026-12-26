@@ -14,11 +14,12 @@ use Phil\Automations\Engine\Payload;
 use Phil\NewsletterBundle\Application\Subscriptions;
 use Phil\NewsletterBundle\Domain\Contract\MailingListRepository;
 use Phil\NewsletterBundle\Domain\Contract\SubscriberRepository;
+use Phil\NewsletterBundle\Domain\Enum\ConsentSource;
 use Phil\NewsletterBundle\Domain\Model\MailingList;
 
 /**
  * The action `newsletter.unsubscribe`: removes the run's subscriber from a list of their site. Undone by adding them
- * back, only when this step removed them.
+ * back, only when this step removed them and they did not ask to leave since.
  */
 final readonly class UnsubscribeAction implements CompensableAction
 {
@@ -42,7 +43,7 @@ final readonly class UnsubscribeAction implements CompensableAction
     {
         [$subscriber, $list] = Lists::resolve($this->subscribers, $this->lists, $context);
 
-        return Payload::of(['left' => $this->subscriptions->leave($subscriber->id, $list->id), 'list' => $list->id]);
+        return Payload::of(['left' => $this->subscriptions->leave($subscriber->id, $list->id, source: ConsentSource::Automation), 'list' => $list->id]);
     }
 
     #[Override]
@@ -52,7 +53,7 @@ final readonly class UnsubscribeAction implements CompensableAction
         $list = null === $listId ? null : $this->lists->get($listId);
 
         if (true === $result->get('left') && $list instanceof MailingList && null !== $context->subject) {
-            $this->subscriptions->join($context->subject, $list);
+            $this->subscriptions->undoLeave($context->subject, $list);
         }
     }
 }

@@ -17,12 +17,14 @@ phil_newsletter:
             from: 'news@example.com'
             from_name: 'Example'
             reply_to: 'hello@example.com'
+            identity: { name: 'Example Inc.', mailing_address: '1 Main Street, Montréal QC H2X 1Y4', contact: 'hello@example.com' }
             transport: newsletter
             unsubscribe_mailbox: 'leave@example.com'
             window: { days: [1, 2, 3, 4, 5], from: '09:00', until: '17:00', timezone: 'America/Toronto' }
             daily_cap: 5000
             rate: 120
             domain_rates: { gmail.com: 60, outlook.com: 60 }
+            authentication: { dkim_selectors: [s1, s2], spf_includes: ['_spf.provider.example'], return_path: 'bounces.example.com' }
     clicks:
         minimum_seconds: 10
     bounces:
@@ -36,6 +38,9 @@ phil_newsletter:
             per_ip: { limit: 10, interval: '1 hour' }
             per_address: { limit: 5, interval: '1 hour' }
             resend_delay: '5 minutes'
+    consent:
+        form_version: '2026-12'
+        proof_years: 3
     webhooks:
         crm: { url: 'https://crm.example.com/hooks/newsletter', events: [confirmed, unsubscribed] }
     render_budget:
@@ -52,6 +57,11 @@ phil_newsletter:
         transport_failure_rate: 10
         bounce_rate: 5
         complaint_rate: 0.3
+    before_sending:             # "before_sending: false" turns it off
+        authentication: true
+        complaint_rate: 0.3
+        complaint_minimum: 100
+        complaint_days: 30
 ```
 
 | Option | Default | What it does |
@@ -61,7 +71,7 @@ phil_newsletter:
 | `connection` | `doctrine.dbal.default_connection` | The DBAL connection of the tables. |
 | `check_mail_domain` | `true` | Whether the worker that sends the confirmation of a double opt-in asks the DNS first that the address's domain receives mail, and refuses the subscription when it does not; the request never waits on the DNS. |
 | `site` | `default` | The site of a standalone application. |
-| `sites.<key>.base_url` | — | Each site's base address, before the paths of the links in messages. Without it, the router's context. |
+| `sites.<key>.base_url` | — | Each site's base address, before the paths of the links in messages. A list of a site without one is refused, with `SiteWithoutBaseUrl`: the host of the router is never used. See [Sites](subscriptions.md#sites). |
 | `default_profile` | `default` | The profile of a list without its own, and of a template sent on its own. |
 | `profiles.<name>` | one profile `default` from `newsletter@example.com` | The sender profiles. See [Campaigns](campaigns.md#sender-profiles). |
 | `clicks.minimum_seconds` | `10` | A click this soon after its message was sent is a machine's, not counted. |
@@ -74,6 +84,8 @@ phil_newsletter:
 | `subscription.rate_limit.per_ip.limit`, `.interval` | `10`, `1 hour` | Subscriptions per client address, or IPv6 /64 network, in each interval. |
 | `subscription.rate_limit.per_address.limit`, `.interval` | `5`, `1 hour` | Subscriptions per address typed, on each site, subscribed or not, in each interval. |
 | `subscription.rate_limit.resend_delay` | `5 minutes` | The delay before another confirmation goes to the same subscriber. |
+| `consent.form_version` | `1` | The version of the form kept with each consent, 64 characters at most: change it when the text or the template of a page changes. See [The proof of consent](subscriptions.md#the-proof-of-consent). |
+| `consent.proof_years` | `3` | How many years the proof of a consent is kept after its withdrawal, from 3 to 10. |
 | `webhooks.<name>` | none | Receivers of the audience events; `events` empty sends all. Needs `phil/standard-webhooks-bundle`. |
 | `render_budget.max_value_bytes` | `1048576` (1 MiB) | The bytes of each string one render of a template produces. See [Templates of administrators and members](campaigns.md#templates-of-administrators-and-members). |
 | `render_budget.max_total_bytes` | `16777216` (16 MiB) | The bytes of all the strings of one render together. |
@@ -81,18 +93,24 @@ phil_newsletter:
 | `preview_role` | `ROLE_ADMIN` | The role the preview of the editor answers. |
 | `approval.required` | `true` | Whether a campaign is sent, or started at its time, only once approved. See [Approval](campaigns.md#approval). |
 | `approval.role` | `ROLE_NEWSLETTER_APPROVER` | The role that approves campaigns. |
-| `approval.four_eyes` | `false` | Whether the approver must be someone other than the author of the campaign. |
+| `approval.four_eyes` | `false` | Whether the approver must be someone who neither wrote nor edited the campaign. |
 | `circuit_breaker.enabled` | `true` | Pauses a send run whose transport failures, bounces or complaints climb; `circuit_breaker: false` turns it off. See [Send runs and the circuit breaker](campaigns.md#send-runs-and-the-circuit-breaker). |
 | `circuit_breaker.minimum` | `100` | The messages tried, since the run started or was resumed, before the shares are read. |
 | `circuit_breaker.transport_failure_rate` | `10` | The share of attempts the mail transport refused, in percent, past which the run pauses. |
 | `circuit_breaker.bounce_rate` | `5` | The share of messages sent that bounced, in percent, past which the run pauses. |
 | `circuit_breaker.complaint_rate` | `0.3` | The share of messages sent reported as spam, in percent, past which the run pauses. |
+| `before_sending.enabled` | `true` | Pauses the run of a campaign before its first message when its sender profile may not send; `before_sending: false` turns it off. See [The check before sending](campaigns.md#the-check-before-sending). |
+| `before_sending.authentication` | `true` | Whether the SPF, DKIM and DMARC of the profile, read in the DNS, must pass and align. A confirmation or a template sent on its own leaves anyway, with a warning in the log. |
+| `before_sending.complaint_rate` | `0.3` | The share of the recent messages of the profile reported as spam, in percent, past which it is blocked. |
+| `before_sending.complaint_minimum` | `100` | The recent messages sent before that share is read. |
+| `before_sending.complaint_days` | `30` | How many days back the send runs are read. |
 
 Each profile:
 
 | Key | Default | What it does |
 |---|---|---|
 | `from`, `from_name` | — , `''` | The sender. |
+| `identity.name`, `.mailing_address`, `.contact` | — | Who sends: the name they do business under, their mailing address, and a telephone number, an email address or a web address to reach them, 500 characters at most each. Without the three, the profile sends nothing. See [The identification of the sender](campaigns.md#the-identification-of-the-sender). |
 | `reply_to` | `null` | The reply address. |
 | `transport` | `null` | A transport of `framework.mailer.transports`, chosen with `X-Transport`; the default transport otherwise. |
 | `unsubscribe_mailbox` | `null` | An address added to `List-Unsubscribe` as a `mailto:`. |
@@ -100,6 +118,9 @@ Each profile:
 | `daily_cap` | `null` | The messages sent at most in a day. |
 | `rate` | `120` | Messages per minute to one recipient domain. |
 | `domain_rates` | none | Messages per minute to the domains named. |
+| `authentication.dkim_selectors` | none | The selectors the transport signs with, without `._domainkey`; without one, `before_sending.authentication` blocks the profile. |
+| `authentication.spf_includes` | none | The domains the SPF record includes, such as the provider's. |
+| `authentication.return_path` | the domain of `bounces.verp` when it is on, else the domain of `from` | The domain bounces go to, when the provider rewrites it. |
 
 ## The provider's ceiling
 

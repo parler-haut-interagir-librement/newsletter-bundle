@@ -4,14 +4,21 @@ declare(strict_types=1);
 
 namespace Phil\NewsletterBundle\Application;
 
+use DateInterval;
 use DateTimeImmutable;
 use Phil\NewsletterBundle\Application\Event\SendRunCompleted;
 use Phil\NewsletterBundle\Application\Event\SendRunPaused;
 use Phil\NewsletterBundle\Application\Event\SendRunResumed;
 use Phil\NewsletterBundle\Application\Exception\NotFound;
+use Phil\NewsletterBundle\Application\Exception\SendingBlocked;
+use Phil\NewsletterBundle\Application\Message\SendCampaign;
 use Phil\NewsletterBundle\Application\Message\SendDelivery;
+use Phil\NewsletterBundle\Application\Sending\SenderProfiles;
+use Phil\NewsletterBundle\Application\Sending\SendingCheck;
 use Phil\NewsletterBundle\Domain\Contract\DeliveryRepository;
+use Phil\NewsletterBundle\Domain\Contract\MailingListRepository;
 use Phil\NewsletterBundle\Domain\Contract\SendRunRepository;
+use Phil\NewsletterBundle\Domain\Contract\TemplateRepository;
 use Phil\NewsletterBundle\Domain\Enum\PauseReason;
 use Phil\NewsletterBundle\Domain\Enum\SendRunCounter;
 use Phil\NewsletterBundle\Domain\Enum\SendRunStatus;
@@ -19,6 +26,7 @@ use Phil\NewsletterBundle\Domain\Exception\InvalidNewsletterValue;
 use Phil\NewsletterBundle\Domain\Model\Campaign;
 use Phil\NewsletterBundle\Domain\Model\SendRun;
 use Phil\NewsletterBundle\Domain\ValueObject\BreakerPolicy;
+use Phil\NewsletterBundle\Domain\ValueObject\Layout;
 use Psr\Clock\ClockInterface;
 use Symfony\Component\Messenger\BatchDispatcher;
 use Symfony\Component\Messenger\MessageBusInterface;
@@ -29,7 +37,8 @@ use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
  *
  * Each count a worker adds is read back with the run: past a threshold of the breaker, the run is paused and
  * `SendRunPaused` dispatched; once every message it queued was sent or skipped, it is completed. A paused run sends
- * nothing until an operator resumes it, which queues again what it holds; there is no automatic resumption.
+ * nothing until an operator resumes it, which queues again what it holds; there is no automatic resumption. A run whose
+ * sender profile fails the check before sending is paused before its first message.
  */
 final readonly class SendRuns
 {
@@ -37,7 +46,9 @@ final readonly class SendRuns
     public const int PAGE = 500;
 
     /**
-     * @param BreakerPolicy|null $breaker `null` for no circuit breaker
+     * @param BreakerPolicy|null      $breaker   `null` for no circuit breaker
+     * @param SendingCheck|null       $check     `null` for no check before sending
+     * @param TemplateRepository|null $templates `null` to keep no layout: each message then takes the template as it stands
      */
     public function __construct(
         private SendRunRepository $runs,
@@ -46,6 +57,10 @@ final readonly class SendRuns
         private EventDispatcherInterface $events,
         private ClockInterface $clock,
         private ?BreakerPolicy $breaker = new BreakerPolicy(),
+        private ?SendingCheck $check = null,
+        private ?MailingListRepository $lists = null,
+        private ?SenderProfiles $profiles = null,
+        private ?TemplateRepository $templates = null,
     ) {
     }
 
@@ -71,26 +86,69 @@ final readonly class SendRuns
     }
 
     /**
-     * Starts the next send run of a campaign.
+     * The layout a campaign goes out with if it starts now, `null` when it names no template. Read once, then given to
+     * the campaign to compare with its approval and to the run to keep: read again, it could be another.
      */
-    public function start(Campaign $campaign): SendRun
+    public function layoutOf(Campaign $campaign): ?Layout
     {
-        return $this->next($campaign->id, \count($this->runs->ofCampaign($campaign->id)) + 1);
+        return null === $campaign->template || !$this->templates instanceof TemplateRepository ? null : Layout::of($this->templates->find($campaign->site, $campaign->template));
     }
 
     /**
-     * The send run that queues the messages of a campaign: its last one while it is still queuing them, else a new one.
+     * Starts the next send run of a campaign, whose messages all take the layout given, whatever becomes of the template.
+     *
+     * @param Layout|null $layout what `layoutOf()` gave
      */
-    public function current(Campaign $campaign): SendRun
+    public function start(Campaign $campaign, ?Layout $layout = null): SendRun
     {
-        $runs = $this->runs->ofCampaign($campaign->id);
-        $last = array_last($runs);
+        $number = \count($this->runs->ofCampaign($campaign->id)) + 1;
+        $run = new SendRun(SendRun::idFor($campaign->id, $number), $campaign->id, $number, $this->clock->now(), $this->profileOf($campaign));
+        $this->runs->create($run, $layout?->source);
 
-        if ($last instanceof SendRun && !$last->queuedAt instanceof DateTimeImmutable && !$last->status->hasEnded()) {
-            return $last;
+        return $run;
+    }
+
+    /**
+     * The send run that is still queuing the messages of a campaign; `null` when there is none, and one is to be started.
+     */
+    public function current(Campaign $campaign): ?SendRun
+    {
+        $last = array_last($this->runs->ofCampaign($campaign->id));
+
+        return $last instanceof SendRun && !$last->queuedAt instanceof DateTimeImmutable && !$last->status->hasEnded() ? $last : null;
+    }
+
+    /**
+     * The source of the layout the messages of a run take, empty for the house layout; `null` for a run that keeps none,
+     * started before version 0.9.
+     */
+    public function layoutSource(string $runId): ?string
+    {
+        return $this->runs->layout($runId);
+    }
+
+    /**
+     * Asks a worker again to queue the messages of the runs nobody seems to: the queue refused or lost the message that
+     * asked for it. A run is asked for again every quarter of an hour at most, during the day it started: an older one is
+     * left alone, since what it says may no longer be worth sending. A worker still at it is asked twice, and each
+     * message still goes out once.
+     *
+     * @return int how many runs were asked for again
+     */
+    public function askForStalled(): int
+    {
+        $now = $this->clock->now();
+        $before = $now->sub(new DateInterval('PT15M'));
+        $asked = 0;
+
+        foreach ($this->runs->stalled($now->sub(new DateInterval('PT24H')), $before) as $run) {
+            if ($this->runs->askAgain($run->id, $before, $now)) {
+                $this->bus->dispatch(new SendCampaign($run->campaignId, $run->id));
+                ++$asked;
+            }
         }
 
-        return $this->next($campaign->id, \count($runs) + 1);
+        return $asked;
     }
 
     /**
@@ -99,6 +157,21 @@ final readonly class SendRuns
     public function status(?string $runId): ?SendRunStatus
     {
         return null === $runId ? null : $this->runs->get($runId)?->status;
+    }
+
+    /**
+     * Pauses a run about to queue its messages when its sender profile may not send: the messages queued after are
+     * held, as those of any paused run.
+     *
+     * @throws NotFound when the sender profile of the campaign is not configured
+     */
+    public function holdUnlessSendable(SendRun $run): void
+    {
+        $reason = SendRunStatus::Running === $run->status ? $this->check?->run($run)->blockedBy : null;
+
+        if ($reason instanceof PauseReason) {
+            $this->pauseFor($run, $reason);
+        }
     }
 
     /**
@@ -145,8 +218,11 @@ final readonly class SendRuns
 
     /**
      * An operator resumes a paused send run: what it holds is queued again, and the circuit breaker counts from here.
+     * The identity, SPF, DKIM and DMARC of its sender profile are checked again first; its complaints are not, the
+     * operator who resumes the run having judged them.
      *
      * @throws NotFound               when there is no send run of that id
+     * @throws SendingBlocked         when its sender profile does not say who sends, or its SPF, DKIM or DMARC fails
      * @throws InvalidNewsletterValue when the run is not paused
      */
     public function resume(string $runId): void
@@ -154,12 +230,28 @@ final readonly class SendRuns
         $run = $this->get($runId);
         $run->resume();
 
+        $verdict = $this->check?->run($run);
+
+        if (PauseReason::Identification === $verdict?->blockedBy) {
+            throw SendingBlocked::unidentified($verdict);
+        }
+
+        if (PauseReason::Authentication === $verdict?->blockedBy) {
+            throw SendingBlocked::unauthenticated($verdict);
+        }
+
         if (!$this->runs->transition($run, SendRunStatus::Paused)) {
             return;
         }
 
         $this->events->dispatch(new SendRunResumed($run->id, $run->campaignId, $this->clock->now()));
         $this->queuePending($run->id);
+
+        if (!$run->queuedAt instanceof DateTimeImmutable) {
+            // Nobody may be queuing the rest any more: too old, the run is not asked for by the schedule.
+            $this->bus->dispatch(new SendCampaign($run->campaignId, $run->id));
+        }
+
         $this->settle($run);
     }
 
@@ -196,12 +288,17 @@ final readonly class SendRuns
         }
     }
 
-    private function next(string $campaignId, int $number): SendRun
+    /**
+     * The default profile is kept by its name too: a list that names another one later would otherwise take the run
+     * along.
+     */
+    private function profileOf(Campaign $campaign): ?string
     {
-        $run = new SendRun(SendRun::idFor($campaignId, $number), $campaignId, $number, $this->clock->now());
-        $this->runs->create($run);
+        if (null !== $campaign->senderProfile || !$this->lists instanceof MailingListRepository || !$this->profiles instanceof SenderProfiles) {
+            return $campaign->senderProfile;
+        }
 
-        return $run;
+        return $this->lists->get($campaign->listId)->senderProfile ?? $this->profiles->get(null)->name;
     }
 
     private function settle(SendRun $run): void
@@ -232,7 +329,16 @@ final readonly class SendRuns
         $run->pause($reason, $this->clock->now());
 
         if ($this->runs->transition($run, SendRunStatus::Running)) {
-            $this->events->dispatch(new SendRunPaused($run->id, $run->campaignId, $reason, $this->clock->now()));
+            $this->events->dispatch(new SendRunPaused(
+                $run->id,
+                $run->campaignId,
+                $reason,
+                $this->clock->now(),
+                $run->sinceResume(SendRunCounter::Sent),
+                $run->sinceResume(SendRunCounter::Failed),
+                $run->sinceResume(SendRunCounter::Bounced),
+                $run->sinceResume(SendRunCounter::Complained),
+            ));
         }
     }
 }

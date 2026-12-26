@@ -28,9 +28,10 @@
         "ext-mbstring": "*",
         "ext-sodium": "*",
         "doctrine/dbal": "^4.6",
-        "phil/bounce-parser": "^0.1@dev",
+        "phil/bounce-parser": "^0.2@dev",
         "phil/email-address": "^0.1.1@dev",
-        "phil/markup": "^0.5@dev",
+        "phil/mail-auth-check": "^0.2@dev",
+        "phil/markup": "^0.6@dev",
         "phil/standard-webhooks": "^0.1@dev || ^0.2@dev",
         "phil/url": "^0.2@dev || ^0.3@dev",
         "psr/clock": "^1.0",
@@ -49,6 +50,7 @@
         "symfony/security-csrf": "^8.2",
         "symfony/service-contracts": "^3.8",
         "symfony/translation": "^8.2",
+        "symfony/translation-contracts": "^3.8",
         "symfony/uid": "^8.2",
         "twig/twig": "^3.32.1"
     },
@@ -57,9 +59,14 @@
         "doctrine/doctrine-bundle": "^3.4",
         "doctrine/orm": "^3.8",
         "phil/automations": "^0.1@dev",
-        "phil/privacy-bundle": "^0.6@dev",
-        "phil/standard-webhooks-bundle": "^0.7@dev",
+        "phil/bench": "^0.1@dev",
+        "phil/monitoring-bundle": "^0.5@dev || ^0.6@dev",
+        "phil/privacy-bundle": "^0.6@dev || ^0.7@dev",
+        "phil/standard-webhooks-bundle": "^0.7@dev || ^0.8@dev",
         "phpunit/phpunit": "^13.4",
+        "symfony/aha-send-mailer": "^8.2",
+        "symfony/azure-mailer": "^8.2",
+        "symfony/brevo-mailer": "^8.2",
         "symfony/browser-kit": "^8.2.2",
         "symfony/cache": "^8.2.2",
         "symfony/clock": "^8.2",
@@ -71,8 +78,20 @@
         "symfony/http-client": "^8.2.2",
         "symfony/http-kernel": "^8.2.2",
         "symfony/lock": "^8.2",
+        "symfony/mailchimp-mailer": "^8.2",
+        "symfony/mailer-send-mailer": "^8.2",
+        "symfony/mailgun-mailer": "^8.2",
+        "symfony/mailjet-mailer": "^8.2",
+        "symfony/mailomat-mailer": "^8.2",
+        "symfony/mailtrap-mailer": "^8.2",
+        "symfony/postmark-mailer": "^8.2",
         "symfony/remote-event": "^8.2",
+        "symfony/resend-mailer": "^8.2",
+        "symfony/scaleway-mailer": "^8.2",
         "symfony/security-bundle": "^8.2.2",
+        "symfony/sendgrid-mailer": "^8.2",
+        "symfony/sweego-mailer": "^8.2",
+        "symfony/turbo-smtp-mailer": "^8.2",
         "symfony/twig-bridge": "^8.2",
         "symfony/twig-bundle": "^8.2",
         "symfony/yaml": "^8.2"
@@ -81,6 +100,7 @@
         "ext-intl": "For the labels that follow a count, ICU messages that the translator formats with it",
         "doctrine/orm": "To add the newsletter's tables to the schema the ORM generates, with NewsletterSchemaListener",
         "phil/automations": "To offer the triggers and the send and list actions of the newsletter to automations",
+        "phil/monitoring-bundle": "To show, among the health checks, the send runs paused automatically",
         "phil/privacy-bundle": "To answer access and erasure requests for the newsletter's subscribers",
         "phil/standard-webhooks-bundle": "To send the audience events to receivers as signed webhooks",
         "symfony/console": "For the command that reads the bounce mailbox",
@@ -101,7 +121,7 @@
     },
     "extra": {
         "branch-alias": {
-            "dev-main": "0.8.x-dev"
+            "dev-main": "0.9.x-dev"
         }
     }
 }

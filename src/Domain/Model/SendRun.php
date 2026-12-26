@@ -42,6 +42,9 @@ final class SendRun
     private array $baseline = [];
 
     /**
+     * @param ?string $senderProfile the profile it sends under, whatever its list or campaign names later; `null` for a run
+     *                               started before version 0.9
+     *
      * @throws InvalidNewsletterValue when the number is not positive
      */
     public function __construct(
@@ -49,6 +52,7 @@ final class SendRun
         public readonly string $campaignId,
         public readonly int $number,
         public readonly DateTimeImmutable $startedAt,
+        public readonly ?string $senderProfile = null,
     ) {
         if ($number < 1) {
             throw InvalidNewsletterValue::because('The number of a send run is positive.');
@@ -101,7 +105,15 @@ final class SendRun
      */
     public function sinceResume(SendRunCounter $counter): int
     {
-        return $this->count($counter) - ($this->baseline[$counter->value] ?? 0);
+        return $this->count($counter) - $this->countAtResume($counter);
+    }
+
+    /**
+     * What the count was when an operator last resumed the run: 0 before, and for a count the breaker does not read.
+     */
+    public function countAtResume(SendRunCounter $counter): int
+    {
+        return $this->baseline[$counter->value] ?? 0;
     }
 
     /**

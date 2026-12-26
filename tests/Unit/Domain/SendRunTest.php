@@ -14,8 +14,11 @@ use Phil\NewsletterBundle\Domain\Enum\SendRunStatus;
 use Phil\NewsletterBundle\Domain\Exception\InvalidNewsletterValue;
 use Phil\NewsletterBundle\Domain\Model\Campaign;
 use Phil\NewsletterBundle\Domain\Model\SendRun;
+use Phil\NewsletterBundle\Domain\Model\Template;
 use Phil\NewsletterBundle\Domain\ValueObject\BreakerPolicy;
 use Phil\NewsletterBundle\Domain\ValueObject\CampaignApproval;
+use Phil\NewsletterBundle\Domain\ValueObject\ComplaintLimit;
+use Phil\NewsletterBundle\Domain\ValueObject\Layout;
 use Phil\NewsletterBundle\Domain\ValueObject\Site;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -24,8 +27,10 @@ use PHPUnit\Framework\TestCase;
 #[CoversClass(SendRun::class)]
 #[CoversClass(SendRunStatus::class)]
 #[CoversClass(BreakerPolicy::class)]
+#[CoversClass(ComplaintLimit::class)]
 #[CoversClass(CampaignApproval::class)]
 #[CoversClass(Campaign::class)]
+#[CoversClass(Layout::class)]
 final class SendRunTest extends TestCase
 {
     private DateTimeImmutable $at;
@@ -64,9 +69,63 @@ final class SendRunTest extends TestCase
         self::assertTrue($campaign->isApproved());
     }
 
+    /**
+     * The approval holds for the layout the approver saw: changed, added or removed since, it asks for another.
+     */
+    public function testAnApprovalHoldsForItsLayoutOnly(): void
+    {
+        $layout = static fn (?string $source): Layout => Layout::of(null === $source ? null : new Template('house', null, 'S', $source, new DateTimeImmutable()));
+        $campaign = new Campaign('c', Site::default(), 'l', 'Hello', 'Body', template: 'house', author: 'ann');
+        self::assertFalse($campaign->isApprovedWith($layout('A')));
+        self::assertFalse($campaign->isApprovedWith(null));
+
+        $campaign->approve('bob', $this->at, true, $layout('A'));
+        self::assertSame(hash('sha256', 'A'), $campaign->approval?->layout);
+        self::assertSame([true, false, false, false], [$campaign->isApprovedWith($layout('A')), $campaign->isApprovedWith($layout('B')), $campaign->isApprovedWith($layout(null)), $campaign->isApprovedWith(null)]);
+        $this->refused('The template of the campaign changed since its approval: it is sent once it is approved again.', static fn () => $campaign->start(true, $layout('B')));
+        self::assertSame(CampaignStatus::Draft, $campaign->status);
+
+        $campaign->approve('bob', $this->at, true, $layout(null));
+        self::assertTrue($campaign->isApprovedWith($layout(null)), 'A template named before it is written is approved as the house layout.');
+        self::assertFalse($campaign->isApprovedWith($layout('A')));
+        $campaign->start(false, $layout('B'));
+        self::assertSame(CampaignStatus::Sending, $campaign->status);
+    }
+
+    /**
+     * Whoever rewrites the draft of someone else does not approve their own words, even after another edit.
+     */
+    public function testTheFourEyesRuleRefusesWhoeverEditedTheCampaign(): void
+    {
+        $campaign = new Campaign('c', Site::default(), 'l', 'Hello', 'Body', author: 'ann');
+
+        foreach (['bob', 'ann', 'bob', null] as $editor) {
+            $campaign->edit('Hello', 'Another body', '', null, null, null, ClickTracking::Aggregate, $editor);
+        }
+
+        self::assertSame(['bob', 'ann'], $campaign->editors);
+
+        foreach (['ann', 'bob'] as $approver) {
+            $this->refused('Under the four-eyes rule, a campaign is approved by someone who neither wrote nor edited it.', fn () => $campaign->approve($approver, $this->at, true));
+        }
+
+        $campaign->approve('bob', $this->at, false);
+        self::assertTrue($campaign->isApproved());
+        $campaign->approve('eve', $this->at, true);
+        self::assertSame('eve', $campaign->approval?->approver);
+
+        foreach ([' ', str_repeat('e', 192)] as $editor) {
+            $this->refused('The editor of a campaign is not blank and holds at most 191 characters.', static fn () => $campaign->edit('New', 'Body', '', null, null, null, ClickTracking::Aggregate, $editor));
+        }
+
+        self::assertSame('Hello', $campaign->subject, 'A refused edit changes nothing.');
+        $campaign->edit('Hello', 'Body', '', null, null, null, ClickTracking::Aggregate, str_repeat('é', 191));
+        self::assertCount(3, $campaign->editors);
+    }
+
     public function testTheFourEyesRuleWantsAnotherApproverThanTheAuthor(): void
     {
-        $message = 'Under the four-eyes rule, a campaign is approved by someone other than its author.';
+        $message = 'Under the four-eyes rule, a campaign is approved by someone who neither wrote nor edited it.';
         $this->refused($message, static fn () => new Campaign('c', Site::default(), 'l', 'Hello', 'Body', author: 'ann')->approve('ann', new DateTimeImmutable(), true));
         $this->refused($message, static fn () => new Campaign('c', Site::default(), 'l', 'Hello', 'Body')->approve('ann', new DateTimeImmutable(), true));
 
@@ -137,6 +196,7 @@ final class SendRunTest extends TestCase
         $run->resume();
         self::assertSame([SendRunStatus::Running, null, null], [$run->status, $run->pauseReason, $run->pausedAt]);
         self::assertSame([SendRunCounter::Sent->value => 5, SendRunCounter::Failed->value => 2, SendRunCounter::Bounced->value => 1, SendRunCounter::Complained->value => 1], $run->baseline());
+        self::assertSame([5, 0], [$run->countAtResume(SendRunCounter::Sent), $run->countAtResume(SendRunCounter::Skipped)]);
 
         foreach ([SendRunCounter::Sent, SendRunCounter::Failed, SendRunCounter::Bounced, SendRunCounter::Complained] as $counter) {
             self::assertSame(0, $run->sinceResume($counter));
@@ -206,6 +266,26 @@ final class SendRunTest extends TestCase
         $run = SendRun::restore(new SendRun('r', 'c', 1, $this->at), SendRunStatus::Running, null, 1, [SendRunCounter::Sent->value => 1, SendRunCounter::Bounced->value => 1], [], null, null, null);
         self::assertSame(PauseReason::Bounces, new BreakerPolicy(1, 100.0, 99.9, 100.0)->tripped($run));
         self::assertNull(new BreakerPolicy(1, 100.0, 100.0, 100.0)->tripped($run));
+    }
+
+    public function testTheLimitOfTheComplaintsOfAProfile(): void
+    {
+        $limit = new ComplaintLimit();
+        self::assertSame([0.3, 100, 30], [$limit->rate, $limit->minimum, $limit->days]);
+        self::assertSame([0.0, 1, 1], [new ComplaintLimit(0.0)->rate, new ComplaintLimit(100.0, 1)->minimum, new ComplaintLimit(days: 1)->days]);
+
+        self::assertFalse($limit->isExceeded(99, 99));
+        self::assertTrue($limit->isExceeded(100, 1));
+        self::assertFalse($limit->isExceeded(1000, 3));
+        self::assertTrue($limit->isExceeded(1000, 4));
+        self::assertTrue(new ComplaintLimit(1.0)->isExceeded(10_000, 101));
+
+        foreach ([-0.1, 100.1] as $rate) {
+            $this->refused('The complaint rate of a sender profile is a percentage, from 0 to 100.', static fn (): ComplaintLimit => new ComplaintLimit($rate));
+        }
+
+        $this->refused('The minimum and the days of a complaint limit are positive.', static fn (): ComplaintLimit => new ComplaintLimit(minimum: 0));
+        $this->refused('The minimum and the days of a complaint limit are positive.', static fn (): ComplaintLimit => new ComplaintLimit(days: 0));
     }
 
     private function refused(string $message, Closure $change): void

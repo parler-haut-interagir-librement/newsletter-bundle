@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=4429d603f5a2f4f57439c107895fd248e0a71c4ab1b24456e303d1097269d787 -->
+<!-- phil-dev source-sha256=3cf20e09bbfdced6688e759e52710ca05c8f38efc64384d98d8dcb57e25a4b32 -->
 # Journal des modifications
 
 [English](CHANGELOG.md)
@@ -6,6 +6,162 @@
 Tous les changements notables de `phil/newsletter-bundle` sont consignés dans ce fichier.
 
 Les mises à jour suivent les principes de [Keep a CHANGELOG](https://keepachangelog.com/).
+
+## 0.9.0-alpha - 2026-12-26
+
+**À faire à la mise à niveau** : donner à chaque profil d'expéditeur une `identity`, sans laquelle rien n'est envoyé ;
+exécuter la migration qui ajoute les tables `phil_newsletter_consent`, `phil_newsletter_soft_bounce` et
+`phil_newsletter_campaign_editor`, les colonnes `sender_profile`, `layout` et `asked_at` de `phil_newsletter_send_run`,
+`approved_layout` de `phil_newsletter_campaign` et `pending_external_id` de `phil_newsletter_membership`, et planifier
+`phil:newsletter:purge-consents` chaque jour ; approuver de nouveau les campagnes qui nomment un gabarit ; passer
+`addressVerified: true` à `Subscriptions::subscribe()` avec un `externalId` dont l'application a confirmé l'adresse, et
+la personne qui modifie à `Campaign::edit()` sous `approval.four_eyes` ; avec `bounces.imap.delete`, donner aux rebonds
+un dossier à eux ; nommer les sélecteurs DKIM de chaque profil, ou désactiver le nouveau contrôle, sans quoi l'exécution
+d'envoi de chaque campagne est mise en pause avant son premier message ; régler `sites.<key>.base_url` pour chaque site
+qui a une liste : sans elle, ses listes et ses campagnes sont refusées. Voir
+[Mise à niveau vers 0.9](doc/fr/campaigns.md#mise-à-niveau-vers-09).
+
+### Ajouté
+
+- L'identification de l'expéditeur : `profiles.<name>.identity` contient son nom, son adresse postale et son moyen de
+  contact, que montre chaque message, comme le demande la loi canadienne anti-pourriel. Un gabarit qui ne les montre pas
+  les reçoit à la fin du message. Voir
+  [L'identification de l'expéditeur](doc/fr/campaigns.md#lidentification-de-lexpéditeur).
+- La preuve du consentement : la provenance, le texte montré, la version du formulaire et la date de chaque abonnement,
+  confirmation et départ, dans la table `phil_newsletter_consent`, l'adresse sous forme d'empreinte à clé ; `Consents`
+  la lit, `consent.form_version` et `consent.proof_years` la règlent, `phil:newsletter:purge-consents` supprime ce qui
+  ne sert plus. Voir [La preuve du consentement](doc/fr/subscriptions.md#la-preuve-du-consentement).
+- La page d'abonnement montre qui demande le consentement, pour quoi, et comment le retirer.
+- Le contrôle avant envoi : avant qu'une campagne mette ses messages en file, le SPF, le DKIM et le DMARC de son profil
+  d'expéditeur sont lus dans le DNS par `phil/mail-auth-check`, et la part de ses messages récents signalés comme
+  pourriel est lue dans ses exécutions d'envoi. L'exécution d'un profil qui échoue est mise en pause, avec la raison
+  `authentication` ou `complaints`, jusqu'à ce qu'un opérateur la reprenne. `before_sending` le règle,
+  `before_sending: false` le désactive, et `profiles.<name>.authentication` nomme les sélecteurs DKIM, les inclusions
+  SPF et le chemin de retour. Voir [Le contrôle avant envoi](doc/fr/campaigns.md#le-contrôle-avant-envoi).
+- Un avertissement dans le journal, une fois par jour au plus pour chaque profil d'expéditeur, quand une confirmation ou
+  un gabarit envoyé seul part alors que le SPF, le DKIM ou le DMARC de son profil échoue : le message part quand même.
+  `before_sending` et `before_sending.authentication` le désactivent. Voir
+  [Le contrôle avant envoi](doc/fr/campaigns.md#le-contrôle-avant-envoi).
+- `SendingCheck` et son `SendingVerdict`, pour une page de l'application qui montre ce qui manque à un profil ;
+  l'exception `SendingBlocked` ; `ComplaintLimit` ; `PauseReason::Authentication`.
+- La recette Flex 0.9 nomme un sélecteur DKIM, et désactive le contrôle dans les environnements `dev` et `test`.
+- Le contrôle de santé `newsletter`, avec `phil/monitoring-bundle` : `degraded` tant qu'une exécution d'envoi est mise
+  en pause par le disjoncteur ou le contrôle avant envoi. Pendant ce temps, la file est vide et paraît en santé. Voir
+  [Les exécutions d'envoi et le disjoncteur](doc/fr/campaigns.md#les-exécutions-denvoi-et-le-disjoncteur).
+- `SendRunPaused` porte les messages envoyés, en échec, rebondis et signalés comme pourriel qui ont décidé la pause.
+- `SuppressionReason` distingue une adresse qui a rebondi, une que le fournisseur garde sur sa propre liste, une qui a
+  atteint la limite des rebonds souples, et une plainte ; `SuppressionRepository::reason()` la lit. Les trois premières
+  étaient gardées comme `bounced`. Voir [Rebonds](doc/fr/bounces.md).
+- `Subscriptions::undoLeave()`, qui rend une liste qu'une automatisation a retirée.
+
+### Modifié
+
+- **Rupture.** Un profil d'expéditeur sans `identity` n'envoie rien : ses campagnes sont mises en pause avec la raison
+  `identification`, ses confirmations et ses gabarits envoyés seuls lèvent `SenderNotIdentified`, et la page
+  d'abonnement de ses listes échoue.
+- **Rupture.** `Subscriptions`, `SubscriptionController` et `NewsletterPrivacy` prennent de nouveaux arguments, et
+  `ContentRenderer::template()` l'identité de l'expéditeur : une application qui les construit ou les appelle elle-même
+  suit [Mise à niveau vers 0.9](doc/fr/campaigns.md#mise-à-niveau-vers-09).
+- **Rupture.** `Subscriptions::subscribe()` et `join()` exigent une `ConsentEvidence`, leur troisième argument, qui
+  contient le texte que la personne a accepté ou le motif de son consentement tacite, la nouvelle énumération
+  `ImpliedConsent` : sans l'un ni l'autre, ils lèvent `InvalidNewsletterValue` et ne gardent rien. `$externalId` devient
+  le quatrième argument de `subscribe()`. Une automatisation inscrit à une liste avec sa seule provenance. Voir
+  [La preuve du consentement](doc/fr/subscriptions.md#la-preuve-du-consentement).
+- **Rupture.** `Subscriptions::subscribe()` demande à un abonné actif ou en pause de confirmer une liste à double
+  confirmation : une application qui a déjà son consentement appelle `join()`.
+- **Rupture.** `SubscriberRepository` déclare `countSoftBounce()`, et `Subscriber::softBounce()` est retirée : le compte
+  est celui du dépôt.
+- **Rupture.** `Subscriptions::subscribe()` lie `$externalId` à l'abonné une fois l'adresse confirmée, ou tout de suite
+  avec le nouvel argument `addressVerified: true` ; une liste sans double confirmation l'ignore sinon.
+- **Rupture.** L'approbation vaut aussi pour le gabarit de la campagne : une campagne qui en nomme un s'approuve de
+  nouveau quand il a changé, et une fois après la mise à niveau. `Campaign::approve()` et `start()`, `CampaignApproval`
+  et `SendRuns::start()` prennent le nouveau `Layout` ; `SendRuns::current()` retourne `null` quand aucune exécution
+  n'est en cours de mise en file, plutôt que d'en démarrer une.
+- **Rupture.** Les *handlers* lèvent `MailNotSent` à la place de l'exception du transport.
+- **Rupture.** `SubscriberRepository` déclare `linkExternalId()`, `forgetPendingExternalId()`, `messageAccepted()`,
+  `saveSuppressed()` et `saveRefused()` ; `SendRunRepository`, `layout()`, `stalled()`, `askAgain()` et
+  `countPausedAutomatically()`, et son `create()` prend la mise en page ; `SuppressionRepository`, `reason()`, et son
+  `suppress()` prend une `SuppressionReason`. `DeliveryRepository::save()` change un envoi qui est là et n'en insère
+  jamais. `Subscriber::delivered()` est retirée.
+- `BounceHandler::handleEvent()` prend l'identifiant que le fournisseur donne au message, puis si le fournisseur a gardé
+  le message pour un échec antérieur, en derniers arguments, facultatifs.
+- `SendRuns::resume()` demande aussi à un *worker* de mettre en file le reste d'une campagne dont les messages n'y
+  étaient pas tous.
+- Exige `phil/bounce-parser` 0.2, qui lit le type du rebond d'un fournisseur.
+- L'effacement d'un abonné garde la preuve de ses consentements, sous une empreinte à clé, le temps de la prescription.
+- Exige `phil/mail-auth-check` et `symfony/translation-contracts`.
+- `SendRuns::resume()` vérifie de nouveau le SPF, le DKIM et le DMARC du profil, et lance `SendingBlocked` quand l'un
+  d'eux échoue.
+- `SendRunRepository` déclare `totalOfProfile()` : un dépôt propre à l'application l'implémente.
+- Exige `phil/mail-auth-check` 0.2, la version mineure qu'ouvre sa branche principale, et aucune plus ancienne.
+- Les dépendances de développement acceptent `phil/privacy-bundle` 0.7, la version mineure qu'ouvre sa branche
+  principale, ainsi que 0.6.
+- Les dépendances de développement acceptent `phil/standard-webhooks-bundle` 0.8, la version mineure qu'ouvre sa branche
+  principale, ainsi que 0.7.
+- Les dépendances de développement nomment `phil/bench`, qui exécute les bancs d'essai.
+
+### Corrigé
+
+- Une campagne dont la file avait refusé ou perdu le message `SendCampaign` restait `sending` pour toujours, sans
+  personne pour l'envoyer : la planification la redemande après un quart d'heure, pendant la journée de son démarrage.
+  Une étape d'automatisation réessayée après un tel refus met aussi son message en file. Voir
+  [L'envoi](doc/fr/campaigns.md#lenvoi).
+- Modifier ou retirer un gabarit pendant qu'une campagne part ne change plus les messages qui restent à envoyer :
+  l'exécution garde la mise en page de son démarrage.
+- `delete: true` effaçait tous les messages marqués supprimés dans le dossier des rebonds, y compris ceux qu'un autre
+  client de courriel avait marqués : `UID EXPUNGE` n'efface plus que les messages traités, là où le serveur le connaît.
+  Voir [La boîte des rebonds](doc/fr/bounces.md#la-boîte-des-rebonds).
+- Un abonné parti, mis en pause, effacé ou dont l'adresse a rebondi pendant qu'un *worker* attendait le serveur de
+  courriel ou le DNS voyait son ancien état réécrit : chaque écriture ne change plus que ce dont il s'agit.
+- Défaire une automatisation qui a retiré un abonné d'une liste ne remet plus une personne partie d'elle-même depuis, et
+  n'invente plus de consentement pour une personne qui n'était pas sur la liste.
+- La documentation dit qu'un message *accepté par le transport*, et non livré, remet à zéro le compte des rebonds
+  souples.
+- Une liste qui prend un autre profil d'expéditeur n'emporte plus les messages qu'elle a envoyés ni leurs plaintes : une
+  exécution d'envoi garde son profil, dans la nouvelle colonne `sender_profile`, et envoie, est contrôlée et reprend sous
+  lui. Un profil était bloqué pour les plaintes d'un autre, ou libéré des siennes. Voir
+  [Le contrôle avant envoi](doc/fr/campaigns.md#le-contrôle-avant-envoi).
+- Un message retardé plusieurs fois compte pour un seul rebond souple : chaque avis comptait, et un seul message suffisait
+  à supprimer une adresse. Voir [Rebonds](doc/fr/bounces.md).
+- Un événement `bounce` ou `dropped` d'un fournisseur ne supprime l'adresse que si l'échec est définitif ou d'un type
+  inconnu : une boîte pleine, un message refusé pour son contenu ou la réputation de l'expéditeur sont des rebonds
+  souples, et une réponse automatique ne change rien. Une personne que le fournisseur tient pour désabonnée, le code 606
+  de Mailgun, est désinscrite et son adresse n'est plus supprimée. Les quinze ponts Mailer qui rapportent des rebonds sont
+  testés par leurs convertisseurs. Voir
+  [Les webhooks des fournisseurs](doc/fr/bounces.md#les-webhooks-des-fournisseurs).
+- Un rapport de rebond qui dit un message remis à un destinataire et refusé à un autre ne supprime plus l'abonné à qui
+  il a été remis : seul compte ce que le rapport dit de l'abonné de l'envoi, et un rapport qui ne le dit pas est laissé
+  à la revue. Voir [Rebonds](doc/fr/bounces.md#la-boîte-des-rebonds).
+
+### Sécurité
+
+- Abonner l'adresse d'une autre personne avec son propre `externalId` la liait à son compte : on lisait alors ses
+  abonnements, ses clics et ses consentements par une demande d'accès, et on les effaçait. L'identifiant attend
+  maintenant la confirmation. Voir
+  [L'identifiant de l'application](doc/fr/subscriptions.md#lidentifiant-de-lapplication).
+- La règle des quatre yeux laissait la personne qui réécrivait le brouillon d'une autre approuver ses propres mots :
+  elle refuse maintenant toute personne qui a écrit ou modifié la campagne. Voir
+  [Approbation](doc/fr/campaigns.md#approbation).
+- Le gabarit d'une campagne approuvée pouvait changer avant son départ, et le nouveau texte partait sans approbation.
+  Voir [Approbation](doc/fr/campaigns.md#approbation).
+- `number_format` prenait n'importe quel nombre de décimales : un court gabarit épuisait la mémoire d'un *worker*, ou
+  arrêtait l'aperçu, hors du `RenderBudget`. Il en écrit au plus 100. Voir
+  [Les gabarits des administrateurs et des membres](doc/fr/campaigns.md#les-gabarits-des-administrateurs-et-des-membres).
+- L'adresse d'un abonné n'atteint plus les journaux de Messenger quand un serveur de courriel la refuse : `MailNotSent`
+  nomme le message, la classe de l'échec et son code.
+- **Rupture.** Le corps d'une campagne tient en 262 144 octets au plus, `Campaign::MAX_BODY_BYTES`, la borne que son aperçu
+  avait déjà : il est mis en page de nouveau pour chaque destinataire. Un corps plus long est refusé avec
+  `InvalidNewsletterValue`, et celui qui est déjà gardé ne peut plus être lu : raccourcissez-le avant la mise à niveau.
+- Les noms des colonnes que les dépôts DBAL insèrent sont vérifiés avant toute requête. Aucun ne venait d'une requête
+  HTTP.
+- Taper l'adresse d'un abonné actif dans le formulaire d'une liste à double confirmation l'y abonnait tout de suite, même
+  à une liste qu'il avait quittée, et la preuve disait qu'il avait consenti : la confirmation lui est maintenant envoyée
+  d'abord. Voir [Les listes et les abonnés](doc/fr/subscriptions.md#les-listes-et-les-abonnés).
+- Un site sans `base_url`, ou dont elle est vide, est refusé par la nouvelle exception `SiteWithoutBaseUrl` : ses listes
+  ne sont pas enregistrées, personne ne s'y inscrit, ses campagnes ne sont ni envoyées ni planifiées, et un message déjà
+  en file n'est pas envoyé. Les liens de ses messages, jetons signés compris, prenaient l'hôte du routeur, qui peut être
+  celui d'un autre site. Voir [Les sites](doc/fr/subscriptions.md#les-sites).
+- Exige `phil/markup` 0.6.0-alpha, sa dernière version de sécurité ; les versions antérieures ne sont plus acceptées.
 
 ## 0.8.1-alpha - 2026-12-22
 

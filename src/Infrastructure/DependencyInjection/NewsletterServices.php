@@ -19,12 +19,18 @@ use Phil\EmailAddress\EmailValidator;
 use Phil\EmailAddress\SyntaxPolicy;
 use Phil\EmailAddress\TopLevelDomains;
 use Phil\EmailAddress\TypoSuggester;
+use Phil\MailAuthCheck\Contract\TxtResolver;
+use Phil\MailAuthCheck\Dns\DnsGetRecordResolver as DnsTxtResolver;
+use Phil\MailAuthCheck\MailAuthCheck;
 use Phil\Markup\Adapter\DefaultCompiler;
 use Phil\Markup\Adapter\SanitizerPurifier;
 use Phil\Markup\Markup;
+use Phil\MonitoringBundle\Domain\Contract\HealthCheck;
+use Phil\MonitoringBundle\PhilMonitoringBundle;
 use Phil\NewsletterBundle\Application\ApprovalPolicy;
 use Phil\NewsletterBundle\Application\Bounces\BounceHandler;
 use Phil\NewsletterBundle\Application\Campaigns;
+use Phil\NewsletterBundle\Application\Consents;
 use Phil\NewsletterBundle\Application\Content\ContentRenderer;
 use Phil\NewsletterBundle\Application\Content\RenderBudget;
 use Phil\NewsletterBundle\Application\Content\SandboxedTemplates;
@@ -45,14 +51,17 @@ use Phil\NewsletterBundle\Application\Handler\SendDeliveryHandler;
 use Phil\NewsletterBundle\Application\ListRecipients;
 use Phil\NewsletterBundle\Application\NewsletterKey;
 use Phil\NewsletterBundle\Application\NewsletterUrls;
+use Phil\NewsletterBundle\Application\Sending\AuthenticationWarning;
 use Phil\NewsletterBundle\Application\Sending\MessageComposer;
 use Phil\NewsletterBundle\Application\Sending\SenderProfile;
 use Phil\NewsletterBundle\Application\Sending\SenderProfiles;
+use Phil\NewsletterBundle\Application\Sending\SendingCheck;
 use Phil\NewsletterBundle\Application\SendRuns;
 use Phil\NewsletterBundle\Application\SignedLinks;
 use Phil\NewsletterBundle\Application\Subscriptions;
 use Phil\NewsletterBundle\Application\Tracking\ClickTracker;
 use Phil\NewsletterBundle\Domain\Contract\CampaignRepository;
+use Phil\NewsletterBundle\Domain\Contract\ConsentRepository;
 use Phil\NewsletterBundle\Domain\Contract\DeliveryRepository;
 use Phil\NewsletterBundle\Domain\Contract\EngagementRepository;
 use Phil\NewsletterBundle\Domain\Contract\MailingListRepository;
@@ -61,6 +70,8 @@ use Phil\NewsletterBundle\Domain\Contract\SubscriberRepository;
 use Phil\NewsletterBundle\Domain\Contract\SuppressionRepository;
 use Phil\NewsletterBundle\Domain\Contract\TemplateRepository;
 use Phil\NewsletterBundle\Domain\ValueObject\BreakerPolicy;
+use Phil\NewsletterBundle\Domain\ValueObject\ComplaintLimit;
+use Phil\NewsletterBundle\Domain\ValueObject\SenderIdentity;
 use Phil\NewsletterBundle\Domain\ValueObject\SendWindow;
 use Phil\NewsletterBundle\Infrastructure\Automations\AudienceTrigger;
 use Phil\NewsletterBundle\Infrastructure\Automations\LinkClickedTrigger;
@@ -68,7 +79,9 @@ use Phil\NewsletterBundle\Infrastructure\Automations\SendAction;
 use Phil\NewsletterBundle\Infrastructure\Automations\SubscribeAction;
 use Phil\NewsletterBundle\Infrastructure\Automations\UnsubscribeAction;
 use Phil\NewsletterBundle\Infrastructure\Console\FetchBouncesCommand;
+use Phil\NewsletterBundle\Infrastructure\Console\PurgeConsentsCommand;
 use Phil\NewsletterBundle\Infrastructure\Dbal\DbalCampaignRepository;
+use Phil\NewsletterBundle\Infrastructure\Dbal\DbalConsentRepository;
 use Phil\NewsletterBundle\Infrastructure\Dbal\DbalDeliveryRepository;
 use Phil\NewsletterBundle\Infrastructure\Dbal\DbalEngagementRepository;
 use Phil\NewsletterBundle\Infrastructure\Dbal\DbalMailingListRepository;
@@ -81,6 +94,7 @@ use Phil\NewsletterBundle\Infrastructure\Http\ClickController;
 use Phil\NewsletterBundle\Infrastructure\Http\PreviewController;
 use Phil\NewsletterBundle\Infrastructure\Http\SubscriptionController;
 use Phil\NewsletterBundle\Infrastructure\Imap\ImapBounceMailbox;
+use Phil\NewsletterBundle\Infrastructure\Monitoring\SendRunsHealthCheck;
 use Phil\NewsletterBundle\Infrastructure\Privacy\NewsletterPrivacy;
 use Phil\NewsletterBundle\Infrastructure\RateLimiter\RateLimiterSendThrottle;
 use Phil\NewsletterBundle\Infrastructure\RateLimiter\SubscriptionRateLimiter;
@@ -106,7 +120,7 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\tagged_it
 
 /**
  * The services of the bundle, from its processed configuration. The optional integrations — `phil/automations`,
- * `phil/privacy-bundle`, Symfony's RemoteEvent, `phil/standard-webhooks-bundle`, the ORM's schema listener — are
+ * `phil/privacy-bundle`, `phil/monitoring-bundle`, Symfony's RemoteEvent, `phil/standard-webhooks-bundle`, the ORM's schema listener — are
  * registered only when their packages are installed and, for the webhooks and the mailbox, configured.
  */
 final class NewsletterServices
@@ -133,7 +147,7 @@ final class NewsletterServices
         $imap = self::array($bounces['imap']);
 
         self::repositories($services, $connection, $clock, $secret);
-        self::profiles($services, self::array($config['profiles']), self::string($config['default_profile']));
+        self::profiles($services, self::array($config['profiles']), self::string($config['default_profile']), true === $verp['enabled'] ? self::string($verp['domain']) : null);
 
         $services->set(CurrentSite::class, ConfiguredSite::class)->args([self::string($config['site'])]);
         $services->set(SignedLinks::class)->args([$secret, $clock]);
@@ -169,18 +183,25 @@ final class NewsletterServices
         $limiter = self::subscriptionLimiter($services, self::array(self::array($config['subscription'])['rate_limit']), self::string($config['rate_limiter_storage']), $secret);
         $services->set(Subscriptions::class)->args([
             service(MailingListRepository::class), service(SubscriberRepository::class), service(SuppressionRepository::class), service(DeliveryRepository::class),
-            service(EngagementRepository::class), service(EmailValidator::class), service('messenger.default_bus'), service('event_dispatcher'), $clock, $limiter instanceof ReferenceConfigurator ? service(ConfirmationThrottle::class) : null,
+            service(EngagementRepository::class), service(ConsentRepository::class), service(EmailValidator::class), service('messenger.default_bus'), service('event_dispatcher'), $clock, $limiter instanceof ReferenceConfigurator ? service(ConfirmationThrottle::class) : null,
+            service(NewsletterUrls::class),
         ]);
+        $consent = self::array($config['consent']);
+        $services->set(Consents::class)->args([service(ConsentRepository::class), $clock, self::integer($consent['proof_years'])]);
+        $services->set(PurgeConsentsCommand::class)->args([service(Consents::class)])->tag('console.command', ['command' => 'phil:newsletter:purge-consents']);
         $approval = self::array($config['approval']);
         $breaker = self::array($config['circuit_breaker']);
         $services->set(ApprovalPolicy::class)->args([true === $approval['required'], self::string($approval['role']), true === $approval['four_eyes']]);
         $services->set(SendRuns::class)->args([
             service(SendRunRepository::class), service(DeliveryRepository::class), service('messenger.default_bus'), service('event_dispatcher'), $clock,
             true === $breaker['enabled'] ? inline_service(BreakerPolicy::class)->args([self::integer($breaker['minimum']), $breaker['transport_failure_rate'], $breaker['bounce_rate'], $breaker['complaint_rate']]) : null,
+            self::beforeSending($services, $builder, self::array($config['before_sending']), $clock, self::string($config['rate_limiter_storage'])),
+            service(MailingListRepository::class), service(SenderProfiles::class), service(TemplateRepository::class),
         ]);
         $services->set(Campaigns::class)->args([
             service(CampaignRepository::class), service(DeliveryRepository::class), service(EngagementRepository::class), service('messenger.default_bus'), $clock,
             service(SendRuns::class), service(ApprovalPolicy::class), service('security.authorization_checker')->nullOnInvalid(), service('security.token_storage')->nullOnInvalid(), service('event_dispatcher'),
+            service(NewsletterUrls::class), service('logger')->nullOnInvalid(),
         ]);
         $services->set(ClickTracker::class)->args([
             service(SignedLinks::class), service(CampaignRepository::class), service(DeliveryRepository::class), service(EngagementRepository::class),
@@ -197,7 +218,7 @@ final class NewsletterServices
         }
 
         self::handlers($services, $clock, true === $imap['enabled'], true === $config['check_mail_domain'], true === $approval['required']);
-        self::http($services, $clock, self::string($config['preview_role']), $limiter);
+        self::http($services, $clock, self::string($config['preview_role']), self::string($consent['form_version']), $limiter);
 
         if (true === $imap['enabled']) {
             $services->set(BounceMailbox::class, ImapBounceMailbox::class)
@@ -222,7 +243,7 @@ final class NewsletterServices
 
     private static function repositories(ServicesConfigurator $services, mixed $connection, mixed $clock, string $secret): void
     {
-        $services->set(MailingListRepository::class, DbalMailingListRepository::class)->args([$connection]);
+        $services->set(MailingListRepository::class, DbalMailingListRepository::class)->args([$connection, service(NewsletterUrls::class)]);
         $services->set(SubscriberRepository::class, DbalSubscriberRepository::class)->args([$connection]);
         $services->set(CampaignRepository::class, DbalCampaignRepository::class)->args([$connection]);
         $services->set(DeliveryRepository::class, DbalDeliveryRepository::class)->args([$connection]);
@@ -230,20 +251,23 @@ final class NewsletterServices
         $services->set(EngagementRepository::class, DbalEngagementRepository::class)->args([$connection]);
         $services->set(SendRunRepository::class, DbalSendRunRepository::class)->args([$connection]);
         $services->set(SuppressionRepository::class, DbalSuppressionRepository::class)->args([$connection, $clock, self::derivedKey($secret, 'suppression')]);
+        $services->set(ConsentRepository::class, DbalConsentRepository::class)->args([$connection, self::derivedKey($secret, 'consent')]);
     }
 
     /**
      * @param array<array-key, mixed> $profiles
      */
-    private static function profiles(ServicesConfigurator $services, array $profiles, string $default): void
+    private static function profiles(ServicesConfigurator $services, array $profiles, string $default, ?string $returnPath): void
     {
         if ([] === $profiles) {
-            $profiles = [$default => ['from' => 'newsletter@example.com', 'from_name' => '', 'reply_to' => null, 'transport' => null, 'unsubscribe_mailbox' => null, 'window' => ['days' => [1, 2, 3, 4, 5, 6, 7], 'from' => '00:00', 'until' => '24:00', 'timezone' => 'UTC'], 'daily_cap' => null, 'rate' => 120, 'domain_rates' => []]];
+            $profiles = [$default => ['from' => 'newsletter@example.com', 'from_name' => '', 'reply_to' => null, 'transport' => null, 'unsubscribe_mailbox' => null, 'window' => ['days' => [1, 2, 3, 4, 5, 6, 7], 'from' => '00:00', 'until' => '24:00', 'timezone' => 'UTC'], 'daily_cap' => null, 'rate' => 120, 'domain_rates' => [], 'authentication' => ['dkim_selectors' => [], 'spf_includes' => [], 'return_path' => null]]];
         }
 
         foreach ($profiles as $name => $profile) {
             $profile = self::array($profile);
             $window = self::array($profile['window']);
+            $authentication = self::array($profile['authentication']);
+            $identity = self::array($profile['identity'] ?? []);
             $services->set('phil_newsletter.profile.'.$name, SenderProfile::class)
                 ->args([
                     (string) $name,
@@ -256,6 +280,10 @@ final class NewsletterServices
                     $profile['rate'],
                     $profile['domain_rates'],
                     $profile['unsubscribe_mailbox'],
+                    $authentication['dkim_selectors'],
+                    $authentication['spf_includes'],
+                    $authentication['return_path'] ?? $returnPath,
+                    [] === $identity ? null : inline_service(SenderIdentity::class)->args([$identity['name'], $identity['mailing_address'], $identity['contact']]),
                 ])
                 ->tag(self::PROFILE_TAG);
         }
@@ -263,18 +291,58 @@ final class NewsletterServices
         $services->set(SenderProfiles::class)->args([tagged_iterator(self::PROFILE_TAG), $default]);
     }
 
+    /**
+     * The check before sending: with `before_sending` off, that the sender is identified and nothing else. The
+     * application's own `TxtResolver` or `MailAuthCheck` is used when it defines one.
+     *
+     * @param array<array-key, mixed> $config
+     */
+    private static function beforeSending(ServicesConfigurator $services, ContainerBuilder $builder, array $config, mixed $clock, string $storage): ReferenceConfigurator
+    {
+        $enabled = true === $config['enabled'];
+        $authentication = $enabled && true === $config['authentication'];
+
+        if ($enabled && !$builder->has(TxtResolver::class)) {
+            $services->set(TxtResolver::class, DnsTxtResolver::class);
+        }
+
+        if ($enabled && !$builder->has(MailAuthCheck::class)) {
+            $services->set(MailAuthCheck::class)->args([service(TxtResolver::class)]);
+        }
+
+        $services->set(SendingCheck::class)->args([
+            service(CampaignRepository::class), service(MailingListRepository::class), service(SenderProfiles::class), service(SendRunRepository::class), $clock,
+            $authentication ? service(MailAuthCheck::class) : null,
+            $enabled ? inline_service(ComplaintLimit::class)->args([$config['complaint_rate'], self::integer($config['complaint_minimum']), self::integer($config['complaint_days'])]) : null,
+        ]);
+
+        if ($authentication) {
+            $services->set(AuthenticationWarning::class)->args([
+                service(MailAuthCheck::class),
+                inline_service(RateLimiterFactory::class)->args([
+                    ['id' => 'phil_newsletter.authentication', 'policy' => 'fixed_window', 'limit' => 1, 'interval' => '1 day'],
+                    inline_service(CacheStorage::class)->args([service($storage)]),
+                    service('lock.factory')->nullOnInvalid(),
+                ]),
+                service('logger')->nullOnInvalid(),
+            ]);
+        }
+
+        return service(SendingCheck::class);
+    }
+
     private static function handlers(ServicesConfigurator $services, mixed $clock, bool $mailbox, bool $checkMailDomain, bool $approvalRequired): void
     {
         $bus = service('messenger.default_bus');
         $services->set(SendCampaignHandler::class)
-            ->args([service(CampaignRepository::class), service(DeliveryRepository::class), service(SegmentResolver::class), $bus, $clock, service(SendRuns::class), $approvalRequired])
+            ->args([service(CampaignRepository::class), service(DeliveryRepository::class), service(SegmentResolver::class), $bus, $clock, service(SendRuns::class), $approvalRequired, service('logger')->nullOnInvalid()])
             ->tag('messenger.message_handler');
         $services->set(SendDeliveryHandler::class)
             ->args([
                 service(DeliveryRepository::class), service(SubscriberRepository::class), service(CampaignRepository::class), service(MailingListRepository::class),
                 service(TemplateRepository::class), service(SuppressionRepository::class), service(SenderProfiles::class), service(SendThrottle::class),
                 service(ContentRenderer::class), service(MessageComposer::class), service(ClickTracker::class), service(SignedLinks::class),
-                service(NewsletterUrls::class), service('mailer.transports'), $bus, $clock, service(SendRuns::class),
+                service(NewsletterUrls::class), service('mailer.transports'), $bus, $clock, service(SendRuns::class), service(AuthenticationWarning::class)->nullOnInvalid(),
             ])
             ->tag('messenger.message_handler');
         $services->set(SendConfirmationHandler::class)
@@ -282,18 +350,19 @@ final class NewsletterServices
                 service(SubscriberRepository::class), service(MailingListRepository::class), service(TemplateRepository::class), service(SenderProfiles::class),
                 service(SignedLinks::class), service(NewsletterUrls::class), service(ContentRenderer::class), service(MessageComposer::class), service('twig'), service('mailer.transports'),
                 $clock, $checkMailDomain ? service(self::MAIL_DOMAINS) : null, service('logger')->nullOnInvalid(), service('lock.factory')->nullOnInvalid(),
+                service(AuthenticationWarning::class)->nullOnInvalid(),
             ])
             ->tag('messenger.message_handler');
         $services->set(DispatchDueCampaignsHandler::class)->args([service(Campaigns::class)])->tag('messenger.message_handler');
         $services->set(NewsletterSchedule::class)->args([$mailbox])->tag('scheduler.schedule_provider', ['name' => NewsletterSchedule::NAME]);
     }
 
-    private static function http(ServicesConfigurator $services, mixed $clock, string $role, ?ReferenceConfigurator $limiter): void
+    private static function http(ServicesConfigurator $services, mixed $clock, string $role, string $formVersion, ?ReferenceConfigurator $limiter): void
     {
         $services->set(SubscriptionController::class)
             ->args([
                 service(Subscriptions::class), service(MailingListRepository::class), service(SubscriberRepository::class), service(SignedLinks::class),
-                service(CurrentSite::class), service('security.csrf.token_manager'), service('twig'), $clock, $limiter,
+                service(CurrentSite::class), service('security.csrf.token_manager'), service('twig'), $clock, service(SenderProfiles::class), service('translator'), $formVersion, $limiter,
             ])
             ->tag('controller.service_arguments')
             ->public();
@@ -322,8 +391,12 @@ final class NewsletterServices
 
         if (interface_exists(PersonalDataExporter::class)) {
             $services->set(NewsletterPrivacy::class)
-                ->args([service(SubscriberRepository::class), service(MailingListRepository::class), service(DeliveryRepository::class), service(EngagementRepository::class), service(Subscriptions::class)])
+                ->args([service(SubscriberRepository::class), service(MailingListRepository::class), service(DeliveryRepository::class), service(EngagementRepository::class), service(Subscriptions::class), service(Consents::class)])
                 ->autoconfigure();
+        }
+
+        if (interface_exists(HealthCheck::class)) {
+            $services->set(SendRunsHealthCheck::class)->args([service(SendRunRepository::class)])->tag(PhilMonitoringBundle::HEALTH_CHECK_TAG);
         }
 
         $consumers = self::array(self::array($config['bounces'])['remote_event_consumers']);
