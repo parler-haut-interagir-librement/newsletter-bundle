@@ -104,7 +104,7 @@ final class ProviderEvents
             'undetermined' => [$permanent, ['data' => ['bounce' => ['type' => 'Undetermined', 'subType' => 'Undetermined', 'message' => '']]]],
         ]];
 
-        yield 'Mailchimp' => [new MailchimpPayloadConverter(), ['event' => 'soft_bounce', 'msg' => ['_id' => 'm', 'ts' => '1793896434', 'email' => self::EMAIL, 'metadata' => [], 'tags' => [], 'diag' => null, 'bounce_description' => null, 'smtp_events' => []]], [
+        yield 'Mailchimp' => [new MailchimpPayloadConverter(), ['event' => 'soft_bounce', 'ts' => '1793896434', 'msg' => ['_id' => 'm', 'ts' => '1793896434', 'email' => self::EMAIL, 'metadata' => [], 'tags' => [], 'diag' => null, 'bounce_description' => null, 'smtp_events' => []]], [
             'full mailbox' => [$passing, ['msg' => ['bounce_description' => 'mailbox_full', 'diag' => 'smtp;552 5.2.2 Over Quota']]],
             'refused by policy' => [$passing, ['event' => 'hard_bounce', 'msg' => ['bounce_description' => 'general', 'diag' => 'smtp;550 5.7.1 refused']]],
             'unknown user' => [$permanent, ['event' => 'hard_bounce', 'msg' => ['bounce_description' => 'bad_mailbox', 'diag' => 'smtp;550 5.1.1 The email account does not exist']]],
@@ -114,6 +114,9 @@ final class ProviderEvents
         yield 'MailerSend' => [new MailerSendPayloadConverter(), ['type' => 'activity.hard_bounced', 'created_at' => '2026-11-27T13:16:14.000000Z', 'data' => ['message_id' => 'm', 'recipient' => self::EMAIL]], [
             'soft bounce' => [$passing, ['type' => 'activity.soft_bounced', 'data' => ['meta' => ['bounce_reason' => 'Unknown reason', 'bounce_code' => 554]]]],
             'hard bounce' => [$permanent, ['data' => ['meta' => ['bounce_reason' => 'Host or domain name not found', 'bounce_code' => 550]]]],
+            'not sent, the address bounced before' => [$permanent, ['type' => 'activity.suppressed', 'data' => ['meta' => ['suppression_reason' => 'hard_bounced']]]],
+            'not sent, unsubscribed' => [$unsubscribe, ['type' => 'activity.suppressed', 'data' => ['meta' => ['suppression_reason' => 'unsubscribed']]]],
+            'not sent, reported as spam before' => [$complaint, ['type' => 'activity.suppressed', 'data' => ['meta' => ['suppression_reason' => 'spam_complained']]]],
             'a reason not known' => [$permanent, []],
         ]];
 

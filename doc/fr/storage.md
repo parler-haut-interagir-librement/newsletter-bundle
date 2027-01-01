@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=48d2cb00f895bc6ca45c76caee62b7638d86b012213eab6ebfbe4d42cf77ea57 -->
+<!-- phil-dev source-sha256=5e6a6fa5d369c701804ebd12c6f9e4b388811037c5f5f117ceb4b3509df9af31 -->
 # Stockage
 
 Le bundle conserve ses données dans des tables d'une connexion Doctrine DBAL, sur PostgreSQL, MySQL, MariaDB ou SQLite.
@@ -7,7 +7,7 @@ Les instants sont des horodatages Unix.
 | Table | Contient |
 |---|---|
 | `phil_newsletter_list` | Les listes, par site et clé |
-| `phil_newsletter_subscriber` | Les abonnés : adresse, identifiant externe, état, dates, rebonds souples |
+| `phil_newsletter_subscriber` | Les abonnés : adresse, identifiant externe, état, dates, rebonds souples, dernière action et message qui lui a demandé de rester |
 | `phil_newsletter_membership` | La place de chaque abonné sur chaque liste |
 | `phil_newsletter_campaign` | Les campagnes, avec leur auteur et leur approbation |
 | `phil_newsletter_campaign_editor` | Qui a modifié chaque campagne : une ligne par campagne et identifiant d'utilisateur |
@@ -71,6 +71,23 @@ Sur MySQL et MariaDB, ces colonnes prennent le jeu de caractères `utf8mb4` et l
 plateforme de la connexion : la collation par défaut de MySQL 8, `utf8mb4_0900_ai_ci`, ignore la casse et les accents.
 Les collations par défaut de PostgreSQL sont déterministes, égales seulement quand les octets le sont, et SQLite compare
 les octets : leurs colonnes gardent la valeur par défaut.
+
+### Mise à niveau depuis 0.10
+
+Les tables `phil_newsletter_membership`, `phil_newsletter_delivery` et `phil_newsletter_recipient_click` gagnent chacune
+un index, par lequel se trouve ce qui expire. `phil_newsletter_delivery` gagne aussi la colonne `claimed_at`, le moment
+où un *worker* a pris le message, et l'index `phil_newsletter_delivery_i4` (`status`, `claimed_at`).
+`phil_newsletter_consent` gagne `list_name`, le nom de la liste au moment de chaque preuve, null pour les preuves déjà
+là. `phil_newsletter_subscriber` gagne `acted_at`, le moment où la personne a fait quelque chose elle-même pour la
+dernière fois, null pour celles déjà là, `stay_asked_at`, et l'index `phil_newsletter_subscriber_i1` (`stay_asked_at`).
+`doctrine:migrations:diff` écrit la migration ; aucune ligne ne change. **Migrez avant que la nouvelle version tourne**,
+sur les serveurs web comme dans les *workers* : les deux lisent et écrivent les nouvelles colonnes. Un envoi laissé à `sending` par un ancien *worker* est clos un
+jour après sa création. Sur une grande table de PostgreSQL, `CREATE INDEX` retient les écritures : choisissez un moment
+calme, ou écrivez-le avec `CONCURRENTLY`, hors transaction.
+
+**La première purge supprime chaque inscription demandée il y a plus de 30 jours et jamais confirmée, et
+les messages et les clics de chaque personne de plus de 13 mois.** Pour les garder, réglez
+`confirmation.expire_after: null` et `retention.recipients: null` avant la mise à jour.
 
 ### Mise à niveau depuis 0.9
 

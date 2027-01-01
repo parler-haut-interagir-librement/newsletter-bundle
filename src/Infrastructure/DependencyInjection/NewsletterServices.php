@@ -45,17 +45,21 @@ use Phil\NewsletterBundle\Application\Handler\DeliverAudienceWebhookHandler;
 use Phil\NewsletterBundle\Application\Handler\DispatchDueCampaignsHandler;
 use Phil\NewsletterBundle\Application\Handler\FetchBouncesHandler;
 use Phil\NewsletterBundle\Application\Handler\NewsletterSchedule;
+use Phil\NewsletterBundle\Application\Handler\PurgeExpiredHandler;
 use Phil\NewsletterBundle\Application\Handler\SendCampaignHandler;
 use Phil\NewsletterBundle\Application\Handler\SendConfirmationHandler;
 use Phil\NewsletterBundle\Application\Handler\SendDeliveryHandler;
+use Phil\NewsletterBundle\Application\Inactivity;
 use Phil\NewsletterBundle\Application\ListRecipients;
 use Phil\NewsletterBundle\Application\NewsletterKey;
 use Phil\NewsletterBundle\Application\NewsletterUrls;
+use Phil\NewsletterBundle\Application\Retention;
 use Phil\NewsletterBundle\Application\Sending\AuthenticationWarning;
 use Phil\NewsletterBundle\Application\Sending\MessageComposer;
 use Phil\NewsletterBundle\Application\Sending\SenderProfile;
 use Phil\NewsletterBundle\Application\Sending\SenderProfiles;
 use Phil\NewsletterBundle\Application\Sending\SendingCheck;
+use Phil\NewsletterBundle\Application\Sending\StayMessage;
 use Phil\NewsletterBundle\Application\SendRuns;
 use Phil\NewsletterBundle\Application\SignedLinks;
 use Phil\NewsletterBundle\Application\Subscriptions;
@@ -79,6 +83,7 @@ use Phil\NewsletterBundle\Infrastructure\Automations\SendAction;
 use Phil\NewsletterBundle\Infrastructure\Automations\SubscribeAction;
 use Phil\NewsletterBundle\Infrastructure\Automations\UnsubscribeAction;
 use Phil\NewsletterBundle\Infrastructure\Console\FetchBouncesCommand;
+use Phil\NewsletterBundle\Infrastructure\Console\PurgeCommand;
 use Phil\NewsletterBundle\Infrastructure\Console\PurgeConsentsCommand;
 use Phil\NewsletterBundle\Infrastructure\Dbal\DbalCampaignRepository;
 use Phil\NewsletterBundle\Infrastructure\Dbal\DbalConsentRepository;
@@ -146,11 +151,15 @@ final class NewsletterServices
         $verp = self::array($bounces['verp']);
         $imap = self::array($bounces['imap']);
 
-        self::repositories($services, $connection, $clock, $secret);
+        /** @var list<string> $previous */
+        $previous = self::array($config['previous_secrets']);
+        $previousLinks = true === $config['previous_links'] ? $previous : [];
+
+        self::repositories($services, $connection, $clock, $secret, $previous);
         self::profiles($services, self::array($config['profiles']), self::string($config['default_profile']), true === $verp['enabled'] ? self::string($verp['domain']) : null);
 
         $services->set(CurrentSite::class, ConfiguredSite::class)->args([self::string($config['site'])]);
-        $services->set(SignedLinks::class)->args([$secret, $clock]);
+        $services->set(SignedLinks::class)->args([$secret, $clock, $previousLinks]);
         $services->set(NewsletterUrls::class)->args([service('router'), array_map(static fn (mixed $site): string => self::string(self::array($site)['base_url']), self::array($config['sites']))]);
         $services->set(SegmentResolver::class, ListRecipients::class)->args([service(SubscriberRepository::class)]);
         $services->set(SendThrottle::class, RateLimiterSendThrottle::class)
@@ -196,7 +205,7 @@ final class NewsletterServices
             service(SendRunRepository::class), service(DeliveryRepository::class), service('messenger.default_bus'), service('event_dispatcher'), $clock,
             true === $breaker['enabled'] ? inline_service(BreakerPolicy::class)->args([self::integer($breaker['minimum']), $breaker['transport_failure_rate'], $breaker['bounce_rate'], $breaker['complaint_rate']]) : null,
             self::beforeSending($services, $builder, self::array($config['before_sending']), $clock, self::string($config['rate_limiter_storage'])),
-            service(MailingListRepository::class), service(SenderProfiles::class), service(TemplateRepository::class),
+            service(MailingListRepository::class), service(SenderProfiles::class), service(TemplateRepository::class), service('logger')->nullOnInvalid(),
         ]);
         $services->set(Campaigns::class)->args([
             service(CampaignRepository::class), service(DeliveryRepository::class), service(EngagementRepository::class), service('messenger.default_bus'), $clock,
@@ -210,14 +219,17 @@ final class NewsletterServices
         $services->set(BounceHandler::class)->args([
             inline_service(BounceParser::class)->arg('$verp', $verpService), service(SubscriberRepository::class), service(DeliveryRepository::class),
             service(SuppressionRepository::class), service(Subscriptions::class), service(CurrentSite::class), $clock, $verpService, self::derivedKey($secret, 'verp'), self::integer($bounces['soft_threshold']),
-            service(SendRuns::class),
+            service(SendRuns::class), self::derivedKeys($previousLinks, 'verp'),
         ]);
 
         if (true === $config['check_mail_domain']) {
             $services->set(self::MAIL_DOMAINS, DnsGetRecordResolver::class);
         }
 
-        self::handlers($services, $clock, true === $imap['enabled'], true === $config['check_mail_domain'], true === $approval['required']);
+        $inactivity = self::inactivity($services, $clock, self::array($config['inactivity']));
+        $linkLifetime = self::string(self::array($config['confirmation'])['link_lifetime']);
+        $linkSeconds = self::duration('phil_newsletter.confirmation.link_lifetime', $linkLifetime);
+        self::handlers($services, $clock, true === $imap['enabled'], true === $config['check_mail_domain'], true === $approval['required'], self::retention($services, $clock, $config, $linkLifetime, $linkSeconds, $inactivity), $linkSeconds, $inactivity);
         self::http($services, $clock, self::string($config['preview_role']), self::string($consent['form_version']), $limiter);
 
         if (true === $imap['enabled']) {
@@ -241,7 +253,20 @@ final class NewsletterServices
         return inline_service('string')->factory(NewsletterKey::derive(...))->args([$secret, $use]);
     }
 
-    private static function repositories(ServicesConfigurator $services, mixed $connection, mixed $clock, string $secret): void
+    /**
+     * @param list<string> $secrets
+     *
+     * @return list<InlineServiceConfigurator>
+     */
+    private static function derivedKeys(array $secrets, string $use): array
+    {
+        return array_map(static fn (string $secret): InlineServiceConfigurator => self::derivedKey($secret, $use), $secrets);
+    }
+
+    /**
+     * @param list<string> $previous
+     */
+    private static function repositories(ServicesConfigurator $services, mixed $connection, mixed $clock, string $secret, array $previous): void
     {
         $services->set(MailingListRepository::class, DbalMailingListRepository::class)->args([$connection, service(NewsletterUrls::class)]);
         $services->set(SubscriberRepository::class, DbalSubscriberRepository::class)->args([$connection]);
@@ -250,8 +275,8 @@ final class NewsletterServices
         $services->set(TemplateRepository::class, DbalTemplateRepository::class)->args([$connection]);
         $services->set(EngagementRepository::class, DbalEngagementRepository::class)->args([$connection]);
         $services->set(SendRunRepository::class, DbalSendRunRepository::class)->args([$connection]);
-        $services->set(SuppressionRepository::class, DbalSuppressionRepository::class)->args([$connection, $clock, self::derivedKey($secret, 'suppression')]);
-        $services->set(ConsentRepository::class, DbalConsentRepository::class)->args([$connection, self::derivedKey($secret, 'consent')]);
+        $services->set(SuppressionRepository::class, DbalSuppressionRepository::class)->args([$connection, $clock, self::derivedKey($secret, 'suppression'), self::derivedKeys($previous, 'suppression')]);
+        $services->set(ConsentRepository::class, DbalConsentRepository::class)->args([$connection, self::derivedKey($secret, 'consent'), self::derivedKeys($previous, 'consent')]);
     }
 
     /**
@@ -331,7 +356,7 @@ final class NewsletterServices
         return service(SendingCheck::class);
     }
 
-    private static function handlers(ServicesConfigurator $services, mixed $clock, bool $mailbox, bool $checkMailDomain, bool $approvalRequired): void
+    private static function handlers(ServicesConfigurator $services, mixed $clock, bool $mailbox, bool $checkMailDomain, bool $approvalRequired, bool $purge, int $linkSeconds, bool $inactivity): void
     {
         $bus = service('messenger.default_bus');
         $services->set(SendCampaignHandler::class)
@@ -343,6 +368,7 @@ final class NewsletterServices
                 service(TemplateRepository::class), service(SuppressionRepository::class), service(SenderProfiles::class), service(SendThrottle::class),
                 service(ContentRenderer::class), service(MessageComposer::class), service(ClickTracker::class), service(SignedLinks::class),
                 service(NewsletterUrls::class), service('mailer.transports'), $bus, $clock, service(SendRuns::class), service(AuthenticationWarning::class)->nullOnInvalid(),
+                $inactivity ? service(StayMessage::class) : null,
             ])
             ->tag('messenger.message_handler');
         $services->set(SendConfirmationHandler::class)
@@ -350,11 +376,11 @@ final class NewsletterServices
                 service(SubscriberRepository::class), service(MailingListRepository::class), service(TemplateRepository::class), service(SenderProfiles::class),
                 service(SignedLinks::class), service(NewsletterUrls::class), service(ContentRenderer::class), service(MessageComposer::class), service('twig'), service('mailer.transports'),
                 $clock, $checkMailDomain ? service(self::MAIL_DOMAINS) : null, service('logger')->nullOnInvalid(), service('lock.factory')->nullOnInvalid(),
-                service(AuthenticationWarning::class)->nullOnInvalid(),
+                service(AuthenticationWarning::class)->nullOnInvalid(), $linkSeconds,
             ])
             ->tag('messenger.message_handler');
         $services->set(DispatchDueCampaignsHandler::class)->args([service(Campaigns::class)])->tag('messenger.message_handler');
-        $services->set(NewsletterSchedule::class)->args([$mailbox])->tag('scheduler.schedule_provider', ['name' => NewsletterSchedule::NAME]);
+        $services->set(NewsletterSchedule::class)->args([$mailbox, '1 minute', '5 minutes', $purge])->tag('scheduler.schedule_provider', ['name' => NewsletterSchedule::NAME]);
     }
 
     private static function http(ServicesConfigurator $services, mixed $clock, string $role, string $formVersion, ?ReferenceConfigurator $limiter): void
@@ -425,7 +451,11 @@ final class NewsletterServices
                 ->tag('messenger.message_handler');
         }
 
-        if (class_exists(ToolEvents::class) && $builder->hasExtension('doctrine')) {
+        // Not `hasExtension('doctrine')`: the kernel loads each extension in a container of its own, where no other is
+        // registered. Through the bag, because static analysis types `getParameter()` from the analysing application.
+        $bundles = $builder->getParameterBag()->all()['kernel.bundles'] ?? null;
+
+        if (class_exists(ToolEvents::class) && isset(self::array($bundles)['DoctrineBundle'])) {
             $services->set(NewsletterSchemaListener::class)
                 ->args([service(self::string($config['connection']))])
                 ->tag('doctrine.event_listener', ['event' => ToolEvents::postGenerateSchema]);
@@ -474,9 +504,11 @@ final class NewsletterServices
     }
 
     /**
+     * @return positive-int the seconds
+     *
      * @throws InvalidConfigurationException when the text is not a positive duration of the Rate Limiter component, such as "15 minutes"
      */
-    private static function duration(string $option, string $duration): void
+    private static function duration(string $option, string $duration): int
     {
         try {
             $seconds = new DateTimeImmutable('@0')->modify('+'.$duration)->getTimestamp();
@@ -487,6 +519,66 @@ final class NewsletterServices
         if (null === $seconds || $seconds <= 0) {
             throw new InvalidConfigurationException(\sprintf('"%s" is a duration, such as "15 minutes", not "%s".', $option, $duration));
         }
+
+        return $seconds;
+    }
+
+    /**
+     * @param array<array-key, mixed> $config
+     *
+     * @return bool whether the schedule has anything to delete or anyone to ask
+     */
+    private static function retention(ServicesConfigurator $services, mixed $clock, array $config, string $linkLifetime, int $linkSeconds, bool $inactivity): bool
+    {
+        $unconfirmed = self::array($config['confirmation'])['expire_after'];
+        $unconfirmed = null === $unconfirmed ? null : self::string($unconfirmed);
+
+        if (null !== $unconfirmed && self::duration('phil_newsletter.confirmation.expire_after', $unconfirmed) < $linkSeconds) {
+            throw new InvalidConfigurationException(\sprintf('"phil_newsletter.confirmation.expire_after" is no shorter than "phil_newsletter.confirmation.link_lifetime", "%s", not "%s".', $linkLifetime, $unconfirmed));
+        }
+
+        [$recipients, $ended] = array_map(static function (string $option) use ($config): ?string {
+            $duration = self::array($config['retention'])[$option];
+
+            if (null === $duration) {
+                return null;
+            }
+
+            self::duration('phil_newsletter.retention.'.$option, self::string($duration));
+
+            return self::string($duration);
+        }, ['recipients', 'ended']);
+
+        $services->set(Retention::class)->args([service(Subscriptions::class), service(DeliveryRepository::class), service(EngagementRepository::class), $clock, $unconfirmed, $recipients, $ended]);
+        $reviewed = $inactivity ? service(Inactivity::class) : null;
+        $services->set(PurgeExpiredHandler::class)->args([service(Retention::class), $reviewed])->tag('messenger.message_handler');
+        $services->set(PurgeCommand::class)->args([service(Retention::class), $reviewed])->tag('console.command', ['command' => 'phil:newsletter:purge']);
+
+        return $inactivity || [] !== array_filter([$unconfirmed, $recipients, $ended], is_string(...));
+    }
+
+    /**
+     * @param array<array-key, mixed> $config
+     *
+     * @return bool whether the inactive subscribers are asked to stay
+     */
+    private static function inactivity(ServicesConfigurator $services, mixed $clock, array $config): bool
+    {
+        if (true !== $config['enabled']) {
+            return false;
+        }
+
+        [$askAfter, $stopAfter] = array_map(static function (string $option) use ($config): string {
+            $duration = self::string($config[$option]);
+            self::duration('phil_newsletter.inactivity.'.$option, $duration);
+
+            return $duration;
+        }, ['ask_after', 'stop_after']);
+
+        $services->set(Inactivity::class)->args([service(Subscriptions::class), service(SubscriberRepository::class), service(DeliveryRepository::class), service('messenger.default_bus'), $clock, $askAfter, $stopAfter]);
+        $services->set(StayMessage::class)->args([service(Subscriptions::class), service(TemplateRepository::class), service(ContentRenderer::class), service(SignedLinks::class), service(NewsletterUrls::class), service('twig'), $clock, $stopAfter]);
+
+        return true;
     }
 
     /**

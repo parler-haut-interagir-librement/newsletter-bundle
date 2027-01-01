@@ -29,4 +29,13 @@ enum ConsentSource: string
 
     /** The erasure of the person's data. */
     case Erasure = 'erasure';
+
+    /** The end of a request that nobody confirmed in time. */
+    case Expiry = 'expiry';
+
+    /** The page the message to an inactive subscriber opens, where they say they want to stay. */
+    case Renewal = 'renewal';
+
+    /** The silence of an inactive subscriber who was asked whether they want to stay. */
+    case Inactivity = 'inactivity';
 }

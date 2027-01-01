@@ -18,6 +18,7 @@ use Phil\MailAuthCheck\MailAuthCheck;
 use Phil\NewsletterBundle\Application\ApprovalPolicy;
 use Phil\NewsletterBundle\Application\Bounces\BounceHandler;
 use Phil\NewsletterBundle\Application\Campaigns;
+use Phil\NewsletterBundle\Application\Content\RenderedMessage;
 use Phil\NewsletterBundle\Application\Exception\MailNotSent;
 use Phil\NewsletterBundle\Application\Exception\NotFound;
 use Phil\NewsletterBundle\Application\Exception\SenderNotIdentified;
@@ -649,6 +650,45 @@ final class SendingTest extends TestCase
         self::assertSame(2, $this->sentCount(), 'Subscribing again asks for a new confirmation.');
     }
 
+    /**
+     * A mailbox hides a message whose `Message-ID` it already holds: the copy keeps it, another request does not.
+     */
+    public function testAConfirmationSentTwiceForOneRequestCarriesTheSameMessageId(): void
+    {
+        $n = $this->newsletter;
+        $list = $n->list();
+        $n->subscriptions->subscribe($list, 'ada@example.com', Newsletter::consent());
+        $ada = $n->subscribers->byEmail(Site::default(), 'ada@example.com');
+        self::assertInstanceOf(Subscriber::class, $ada);
+
+        $this->confirmationHandler()(new SendConfirmation($ada->id, $list->id));
+        // The worker stopped before it noted that the confirmation left.
+        $n->connection->executeStatement('UPDATE phil_newsletter_membership SET confirmation_sent_at = NULL');
+        $n->clock->sleep(60);
+        $this->confirmationHandler()(new SendConfirmation($ada->id, $list->id));
+
+        $n->subscriptions->subscribe($list, 'ada@example.com', Newsletter::consent());
+        $this->confirmationHandler()(new SendConfirmation($ada->id, $list->id));
+
+        [$first, $copy, $another] = $this->messageIds();
+        self::assertMatchesRegularExpression('/^<confirm-[0-9a-f]{24}\.1794564000@example\.com>$/D', $first);
+        self::assertSame($first, $copy);
+        self::assertSame(str_replace('1794564000', '1794564060', $first), $another);
+    }
+
+    public function testTheMessageIdOfADeliveryIsDrawnFromItAndItsDomainIsWrittenInAscii(): void
+    {
+        $list = $this->newsletter->list('news', false);
+        $ada = $this->subscribe($list, 'ada@example.com');
+        $message = new RenderedMessage('Hi', '<p>Hi</p>', 'Hi');
+
+        foreach (['news@example.com', 'news@bücher.example'] as $from) {
+            $this->newsletter->mailer->send($this->composer()->compose('d1', $ada, new SenderProfile('default', $from), $message, ''));
+        }
+
+        self::assertSame(['<d1@example.com>', '<d1@xn--bcher-kva.example>'], $this->messageIds());
+    }
+
     public function testMarkingTheConfirmationKeepsAConfirmationThatLandedMeanwhile(): void
     {
         $list = $this->newsletter->list();
@@ -695,6 +735,19 @@ final class SendingTest extends TestCase
         } catch (RecoverableMessageHandlingException $recoverableMessageHandlingException) {
             self::assertSame(0, $recoverableMessageHandlingException->getRetryDelay());
         }
+    }
+
+    public function testTheLinkOfAConfirmationWorksForTheTimeGiven(): void
+    {
+        $list = $this->newsletter->list();
+        $this->newsletter->subscriptions->subscribe($list, 'ada@example.com', Newsletter::consent());
+        $ada = $this->newsletter->subscribers->byEmail(Site::default(), 'ada@example.com');
+        self::assertInstanceOf(Subscriber::class, $ada);
+
+        $this->confirmationHandler(linkLifetime: 259_200)(new SendConfirmation($ada->id, $list->id));
+        $token = $this->token('#/confirm/([A-Za-z0-9_.-]+)"#', (string) $this->newsletter->mailer->sent[0]->getHtmlBody());
+
+        self::assertSame($this->newsletter->clock->now()->getTimestamp() + 259_200, $this->newsletter->links->verify($token, LinkPurpose::Confirm)->expiresAt);
     }
 
     public function testTheConfirmationOfADoubleOptIn(): void
@@ -1102,7 +1155,7 @@ final class SendingTest extends TestCase
         return $recipients;
     }
 
-    private function confirmationHandler(?MailDomainResolver $resolver = null, ?AbstractLogger $logger = null, ?LockFactory $locks = null, ?AuthenticationWarning $authentication = null): SendConfirmationHandler
+    private function confirmationHandler(?MailDomainResolver $resolver = null, ?AbstractLogger $logger = null, ?LockFactory $locks = null, ?AuthenticationWarning $authentication = null, int $linkLifetime = SendConfirmationHandler::LIFETIME): SendConfirmationHandler
     {
         return new SendConfirmationHandler(
             $this->newsletter->subscribers,
@@ -1120,12 +1173,21 @@ final class SendingTest extends TestCase
             $logger,
             $locks,
             $authentication,
+            $linkLifetime,
         );
     }
 
     /**
      * @phpstan-impure
      */
+    /**
+     * @return list<string>
+     */
+    private function messageIds(): array
+    {
+        return array_map(static fn (Email $email): string => $email->getHeaders()->get('Message-ID')?->getBodyAsString() ?? '', $this->newsletter->mailer->sent);
+    }
+
     private function sentCount(): int
     {
         return \count($this->newsletter->mailer->sent);

@@ -9,7 +9,7 @@ change them, and its CHANGELOG says how.
 |---|---|---|
 | `Phil\NewsletterBundle\Application\Contract\CurrentSite` | `site(): Site`, the site of the request | `ConfiguredSite`, the configured one |
 | `Phil\NewsletterBundle\Application\Contract\SegmentResolver` | `recipients(Campaign, DateTimeImmutable): iterable<string>`, the subscriber ids, each once | `ListRecipients`, the whole list |
-| `Phil\NewsletterBundle\Application\Contract\ConfirmationThrottle` | `allowsConfirmation(string $subscriberId): bool`, a place taken for one confirmation, or `false` within the delay | `SubscriptionRateLimiter`, with `subscription.rate_limit` |
+| `Phil\NewsletterBundle\Application\Contract\ConfirmationThrottle` | `allowsConfirmation(string $subscriberId, string $listId): bool`, a place taken for one confirmation of the list, or `false` within the delay | `SubscriptionRateLimiter`, with `subscription.rate_limit` |
 | `Phil\NewsletterBundle\Application\Contract\SendThrottle` | `wait(SenderProfile, string $domain): int`, 0 and a place taken, or the seconds to wait | `RateLimiterSendThrottle` |
 | `Phil\NewsletterBundle\Application\Contract\BounceMailbox` | `unread(int $limit)`, raw messages by id; `acknowledge(string $id)`; `setAside(string $id)`, handled but kept for review, never deleted | `ImapBounceMailbox`, with `bounces.imap` |
 | `Phil\NewsletterBundle\Application\Contract\AudienceWebhookSender` | `send(string $url, string $body, string $id)`, throwing `WebhookNotDelivered` | `StandardWebhooksAudienceSender`, with `webhooks` |
@@ -24,7 +24,7 @@ The repositories are services too, by their interfaces under `Phil\NewsletterBun
 `EngagementRepository`, `SuppressionRepository`, `SendRunRepository` and `ConsentRepository`. A `SendRunRepository` adds
 to a count in the store, never writes it over, and changes a run's state only from the state it was read in, so that the
 workers of one run lose nothing to each other. In the same way, `SubscriberRepository::messageAccepted()`,
-`saveSuppressed()` and `saveRefused()`, and `DeliveryRepository::save()`, write only what they are about, and never
+`saveSuppressed()`, `saveRefused()`, `recordAction()` and `markAskedToStay()`, and `DeliveryRepository::save()`, write only what they are about, and never
 insert a row: the person may have left, or been forgotten, while the mail server was waited for.
 
 ## Events
@@ -43,9 +43,10 @@ insert a row: the person may have left, or been forgotten, while the mail server
 | Template | What it is |
 |---|---|
 | `@PhilNewsletter/pages/layout.html.twig` | The page the public pages extend |
-| `@PhilNewsletter/pages/*.html.twig` | The subscription, confirmation, unsubscription, preference and missing pages |
+| `@PhilNewsletter/pages/*.html.twig` | The subscription, confirmation, unsubscription, staying, preference and missing pages |
 | `@PhilNewsletter/email/layout.html.twig` | The house layout of campaigns |
 | `@PhilNewsletter/email/confirmation.html.twig` | The confirmation of a double opt-in, blocks `subject` and `html` |
+| `@PhilNewsletter/email/stay.html.twig` | The message that asks an inactive subscriber to stay, blocks `subject` and `html` |
 | `@PhilNewsletter/editor/markdown.html.twig` | The Markdown editor |
 
 Override them under `templates/bundles/PhilNewsletterBundle/`. The texts are in the domain `phil_newsletter`.

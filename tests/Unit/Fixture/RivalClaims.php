@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phil\NewsletterBundle\Tests\Unit\Fixture;
 
+use DateTimeImmutable;
 use Override;
 use Phil\NewsletterBundle\Domain\Contract\DeliveryRepository;
 use Phil\NewsletterBundle\Domain\Model\Delivery;
@@ -32,11 +33,23 @@ final readonly class RivalClaims implements DeliveryRepository
     }
 
     #[Override]
-    public function claim(string $id): bool
+    public function claim(string $id, DateTimeImmutable $now): bool
     {
-        $this->inner->claim($id);
+        $this->inner->claim($id, $now);
 
-        return $this->inner->claim($id);
+        return $this->inner->claim($id, $now);
+    }
+
+    #[Override]
+    public function interrupt(DateTimeImmutable $claimedBefore, DateTimeImmutable $createdBefore, int $limit): array
+    {
+        return $this->inner->interrupt($claimedBefore, $createdBefore, $limit);
+    }
+
+    #[Override]
+    public function requeueInterrupted(string $runId): int
+    {
+        return $this->inner->requeueInterrupted($runId);
     }
 
     #[Override]
@@ -79,5 +92,11 @@ final readonly class RivalClaims implements DeliveryRepository
     public function removeOfSubscriber(string $subscriberId): int
     {
         return $this->inner->removeOfSubscriber($subscriberId);
+    }
+
+    #[Override]
+    public function purge(DateTimeImmutable $before, int $limit): int
+    {
+        return $this->inner->purge($before, $limit);
     }
 }

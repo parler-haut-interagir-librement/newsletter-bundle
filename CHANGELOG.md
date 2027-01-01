@@ -6,6 +6,78 @@ All notable changes to `phil/newsletter-bundle` will be documented in this file.
 
 Updates should follow the [Keep a CHANGELOG](https://keepachangelog.com/) principles.
 
+## 0.11.0-alpha - 2027-01-01
+
+### Security
+
+- The proof of a consent quotes the text the page showed. It was written again when the form was sent: a list renamed in
+  between left the proof of a text nobody had read. The pages now send the fingerprint of their text; when it differs,
+  they answer `422`, keep nothing and show the new text. The confirmation names its list, and so does its proof.
+- A subscription that nobody confirms is deleted after 30 days, `confirmation.expire_after`, and so is one refused
+  because its domain receives no mail: the address was kept for ever, and may have been typed by someone else. The
+  schedule `newsletter` does it every hour; without the Scheduler, run `phil:newsletter:purge` each day. The table of the
+  memberships gains an index: see [Upgrading from 0.10](doc/storage.md#upgrading-from-010).
+- The messages sent to each person and their clicks are deleted after 13 months, `retention.recipients`; they were kept
+  until the person was erased. The totals of links and the counts of send runs stay: read those counts rather than
+  `Campaigns::results()` for a campaign older than that. The same schedule and command delete them; their two tables gain
+  an index. See [How long it is kept](doc/tracking.md#how-long-it-is-kept).
+- `previous_secrets` lets the secret change without loss: the links and return paths signed under a former secret still
+  work, the suppressed addresses stay suppressed and the proofs of consent are still found. A new secret broke every
+  unsubscription link, and let the bundle write again to an erased address that had complained. With
+  `previous_links: false`, for a secret that leaked, the former links and return paths are refused and the rest is kept.
+  See [Changing the secret](doc/configuration.md#changing-the-secret).
+- Refuses `phil/standard-webhooks-bundle` before 0.9.0-alpha, its latest security release, when installed; earlier
+  versions are no longer accepted.
+
+### Added
+
+- `confirmation.link_lifetime`, seven days by default, sets how long the link of a confirmation works, which may be
+  less than its subscription is kept: three days and seven days, for instance. `confirmation.expire_after` now accepts
+  less than seven days, down to that lifetime.
+- `retention.ended` deletes a subscription that long after the person left the list, and forgets their address when they
+  have no other; off by default. The proof of the consent and the suppressed addresses stay. See
+  [Lists and subscribers](doc/subscriptions.md#lists-and-subscribers).
+- `inactivity` asks whoever has done nothing for long, twelve months by default, whether they want to stay, once, then
+  ends the subscriptions of those who have not answered 30 days after the message left; off by default. A click is not
+  an action. `Subscriptions::recordAction()` keeps one the bundle does not see. The table of the subscribers gains two
+  columns and an index: see [Subscribers who go silent](doc/subscriptions.md#subscribers-who-go-silent) and
+  [Upgrading from 0.10](doc/storage.md#upgrading-from-010).
+
+### Changed
+
+- **Breaking** for a repository of your own: `SubscriberRepository` declares `unconfirmed()`, `removeUnconfirmed()`, `ended()`,
+  `removeEnded()`, `recordAction()`, `inactive()`, `markAskedToStay()`, `unanswered()` and `claimUnanswered()`. The enum
+  `ConsentSource` gains the cases `Expiry`, `Renewal` and `Inactivity`, and `LinkPurpose` the case `Stay`.
+- **Breaking** for a repository of your own: `DeliveryRepository` declares `purge()`, and `EngagementRepository`
+  `purgeRecipientClicks()`.
+- **Breaking:** a copy of `subscribe.html.twig` or `preferences.html.twig` of the application must hold the hidden field
+  `consent`, with `fingerprint` as its value: see [The proof of consent](doc/subscriptions.md#the-proof-of-consent).
+- **Breaking** for a throttle of your own: `ConfirmationThrottle::allowsConfirmation()` takes the list as its second
+  argument.
+- **Breaking** for a repository of your own: `DeliveryRepository::claim()` takes the moment as its second argument, and
+  `interrupt()` and `requeueInterrupted()` are new. A `match` over `DeliveryStatus` needs the case `Interrupted`.
+- Each proof of consent keeps the name its list had at that time, which the export gives as `list`; `list_name_now` is
+  the present one. Proofs written before have none. The table of the proofs gains the column `list_name`: see
+  [Upgrading from 0.10](doc/storage.md#upgrading-from-010).
+- The development requirements accept `phil/monitoring-bundle` 0.7, the minor version its main branch opens, as well
+  as 0.6.
+
+### Fixed
+
+- Someone who asks for two lists in a row gets the confirmation of each: the delay between two confirmations counted the
+  person, not the list, and the second request waited without a message.
+- A message sent a second time, after a worker stopped before it could note the first, carries the same `Message-ID`, so
+  that a mailbox can tell the copy. The documentation promised it for confirmations, and nothing did it.
+- A profile at its daily ceiling no longer spends the pace of the recipient's domain, and its messages wait for the next
+  day at once, instead of asking again every minute.
+- A message whose worker was stopped while sending it is closed as `interrupted` after an hour, with a warning, and its
+  send run completes; it stayed `sending` for ever. It is not sent again by itself, since it may have left:
+  `SendRuns::sendInterrupted()` does it when you decide so. The table of the deliveries gains a column and an index: see
+  [Upgrading from 0.10](doc/storage.md#upgrading-from-010).
+- The tables of the bundle are in the schema Doctrine compares: the listener that adds them was never registered, so
+  `doctrine:migrations:diff` wrote nothing for them, or their removal once they existed. An application that registered
+  `NewsletterSchemaListener` itself removes that service.
+
 ## 0.10.0-alpha - 2026-12-29
 
 **When upgrading**: on MySQL and MariaDB, run the migration that the next `doctrine:migrations:diff` writes, which

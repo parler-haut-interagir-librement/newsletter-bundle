@@ -38,6 +38,15 @@ phil_newsletter:
             per_ip: { limit: 10, interval: '1 hour' }
             per_address: { limit: 5, interval: '1 hour' }
             resend_delay: '5 minutes'
+    confirmation:
+        link_lifetime: '7 days'
+        expire_after: '30 days'
+    retention:
+        recipients: '13 months'
+        ended: '30 days'
+    inactivity:          # off unless it is there
+        ask_after: '18 months'
+        stop_after: '30 days'
     consent:
         form_version: '2026-12'
         proof_years: 3
@@ -67,7 +76,9 @@ phil_newsletter:
 | Option | Default | What it does |
 |---|---|---|
 | `enabled` | `true` | Registers the bundle's services; `false` registers none. |
-| `secret` | `%kernel.secret%` | The key of the signed links, the VERP tags and the suppression hashes: at least 16 bytes, never a placeholder that begins with `change-me` or `changeme`. The keys of the VERP tags and of the suppression hashes are derived from its value at run time, an environment variable included. A new key breaks the links of every message sent. |
+| `secret` | `%kernel.secret%` | The key of the signed links, the VERP tags and the suppression hashes: at least 16 bytes, never a placeholder that begins with `change-me` or `changeme`. The keys of the VERP tags and of the suppression hashes are derived from its value at run time, an environment variable included. Before you change it, see [Changing the secret](#changing-the-secret). |
+| `previous_secrets` | `[]` | The keys `secret` replaced, newest first, seven at most: what was signed or hashed under them is still read. |
+| `previous_links` | `true` | Whether the links and the return paths signed under `previous_secrets` still work; `false` when one of them leaked. |
 | `connection` | `doctrine.dbal.default_connection` | The DBAL connection of the tables. |
 | `check_mail_domain` | `true` | Whether the worker that sends the confirmation of a double opt-in asks the DNS first that the address's domain receives mail, and refuses the subscription when it does not; the request never waits on the DNS. |
 | `site` | `default` | The site of a standalone application. |
@@ -83,7 +94,14 @@ phil_newsletter:
 | `subscription.rate_limit.enabled` | `true` | Limits the public subscription form and the confirmations of a double opt-in; `rate_limit: false` turns the limits off. See [The limits of the form](subscriptions.md#the-limits-of-the-form). |
 | `subscription.rate_limit.per_ip.limit`, `.interval` | `10`, `1 hour` | Subscriptions per client address, or IPv6 /64 network, in each interval. |
 | `subscription.rate_limit.per_address.limit`, `.interval` | `5`, `1 hour` | Subscriptions per address typed, on each site, subscribed or not, in each interval. |
-| `subscription.rate_limit.resend_delay` | `5 minutes` | The delay before another confirmation goes to the same subscriber. |
+| `subscription.rate_limit.resend_delay` | `5 minutes` | The delay before another confirmation of the same list goes to the same subscriber. |
+| `confirmation.link_lifetime` | `7 days` | How long the link of the confirmation works. |
+| `confirmation.expire_after` | `30 days` | How long a subscription nobody confirms is kept, no shorter than `link_lifetime`; `null` for ever. See [Lists and subscribers](subscriptions.md#lists-and-subscribers). |
+| `retention.recipients` | `13 months` | How long the messages sent to each person and their clicks are kept; `null` for ever. See [How long it is kept](tracking.md#how-long-it-is-kept). |
+| `retention.ended` | `null` | How long a subscription is kept once the person left the list, with their address when they have no other; `null` for ever. The proof of the consent stays. See [Lists and subscribers](subscriptions.md#lists-and-subscribers). |
+| `inactivity` | off | Asks once whoever has done nothing for long whether they stay, then ends the subscriptions of those who do not answer. See [Subscribers who go silent](subscriptions.md#subscribers-who-go-silent). |
+| `inactivity.ask_after` | `12 months` | How long without an action before the person is asked. |
+| `inactivity.stop_after` | `30 days` | How long they have to answer once the message left. |
 | `consent.form_version` | `1` | The version of the form kept with each consent, 64 characters at most: change it when the text or the template of a page changes. See [The proof of consent](subscriptions.md#the-proof-of-consent). |
 | `consent.proof_years` | `3` | How many years the proof of a consent is kept after its withdrawal, from 3 to 10. |
 | `webhooks.<name>` | none | Receivers of the audience events; `events` empty sends all. Needs `phil/standard-webhooks-bundle`. |
@@ -121,6 +139,26 @@ Each profile:
 | `authentication.dkim_selectors` | none | The selectors the transport signs with, without `._domainkey`; without one, `before_sending.authentication` blocks the profile. |
 | `authentication.spf_includes` | none | The domains the SPF record includes, such as the provider's. |
 | `authentication.return_path` | the domain of `bounces.verp` when it is on, else the domain of `from` | The domain bounces go to, when the provider rewrites it. |
+
+## Changing the secret
+
+```yaml
+phil_newsletter:
+    secret: '%env(NEWSLETTER_SECRET)%'
+    previous_secrets: ['%env(NEWSLETTER_FORMER_SECRET)%']
+```
+
+Put the new value in `secret` and the old one first in `previous_secrets`: the links and the return paths of the
+messages sent still work, the suppressed addresses stay suppressed, and the proofs of consent are found. Without it, a
+new secret breaks every unsubscription link, and lets the newsletter write again to an erased address that had
+complained. Keep the old value there as long as you keep suppressed addresses: the hash of an erased address cannot be
+written again without the address.
+
+**When the old secret leaked**, whoever holds it can sign links and return paths: set `previous_links: false`, which
+refuses them and keeps the rest. The unsubscription links already sent then stop working.
+
+The counts of [the limits of the form](subscriptions.md#the-limits-of-the-form) start again from zero. If the secret
+already changed, putting the former value back in `previous_secrets` finds the suppressions and the proofs again.
 
 ## The provider's ceiling
 

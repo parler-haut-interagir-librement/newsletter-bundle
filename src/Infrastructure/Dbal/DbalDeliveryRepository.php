@@ -4,10 +4,14 @@ declare(strict_types=1);
 
 namespace Phil\NewsletterBundle\Infrastructure\Dbal;
 
+use DateTimeImmutable;
+use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\ParameterType;
 use Override;
 use Phil\NewsletterBundle\Domain\Contract\DeliveryRepository;
 use Phil\NewsletterBundle\Domain\Enum\DeliveryStatus;
+use Phil\NewsletterBundle\Domain\Enum\SendRunStatus;
 use Phil\NewsletterBundle\Domain\Model\Delivery;
 
 /**
@@ -33,17 +37,52 @@ final readonly class DbalDeliveryRepository implements DeliveryRepository
     public function save(Delivery $delivery): void
     {
         $this->connection->executeStatement(
-            \sprintf('UPDATE %s SET status = ?, attempts = ?, sent_at = ? WHERE id = ? AND status <> ?', NewsletterSchema::DELIVERIES),
+            \sprintf('UPDATE %s SET status = ?, attempts = ?, sent_at = ?, claimed_at = NULL WHERE id = ? AND status <> ?', NewsletterSchema::DELIVERIES),
             [$delivery->status->value, $delivery->attempts, $delivery->sentAt?->getTimestamp(), $delivery->id, DeliveryStatus::Bounced->value],
         );
     }
 
     #[Override]
-    public function claim(string $id): bool
+    public function claim(string $id, DateTimeImmutable $now): bool
     {
         return 1 === $this->connection->executeStatement(
-            \sprintf('UPDATE %s SET status = ? WHERE id = ? AND status IN (?, ?)', NewsletterSchema::DELIVERIES),
-            [DeliveryStatus::Sending->value, $id, DeliveryStatus::Queued->value, DeliveryStatus::Failed->value],
+            \sprintf('UPDATE %s SET status = ?, claimed_at = ? WHERE id = ? AND status IN (?, ?)', NewsletterSchema::DELIVERIES),
+            [DeliveryStatus::Sending->value, $now->getTimestamp(), $id, DeliveryStatus::Queued->value, DeliveryStatus::Failed->value],
+            [ParameterType::STRING, ParameterType::INTEGER, ParameterType::STRING, ParameterType::STRING, ParameterType::STRING],
+        );
+    }
+
+    #[Override]
+    public function interrupt(DateTimeImmutable $claimedBefore, DateTimeImmutable $createdBefore, int $limit): array
+    {
+        $stopped = 'status = ? AND (claimed_at < ? OR (claimed_at IS NULL AND created_at < ?))';
+        $parameters = [DeliveryStatus::Sending->value, $claimedBefore->getTimestamp(), $createdBefore->getTimestamp()];
+        $types = [ParameterType::STRING, ParameterType::INTEGER, ParameterType::INTEGER];
+        $closed = [];
+
+        foreach ($this->connection->fetchAllAssociative(\sprintf('SELECT %s FROM %s WHERE %s ORDER BY created_at, id LIMIT %d', self::COLUMNS, NewsletterSchema::DELIVERIES, $stopped, max(1, $limit)), $parameters, $types) as $row) {
+            $delivery = $this->delivery($row);
+            $delivery->interrupted();
+
+            // Asked again in the UPDATE: a worker that was only slow, or another schedule, may have saved it since.
+            if (1 === $this->connection->executeStatement(
+                \sprintf('UPDATE %s SET status = ?, claimed_at = NULL WHERE id = ? AND %s', NewsletterSchema::DELIVERIES, $stopped),
+                [$delivery->status->value, $delivery->id, ...$parameters],
+                [ParameterType::STRING, ParameterType::STRING, ...$types],
+            )) {
+                $closed[] = $delivery;
+            }
+        }
+
+        return $closed;
+    }
+
+    #[Override]
+    public function requeueInterrupted(string $runId): int
+    {
+        return (int) $this->connection->executeStatement(
+            \sprintf('UPDATE %s SET status = ? WHERE run_id = ? AND status = ?', NewsletterSchema::DELIVERIES),
+            [DeliveryStatus::Queued->value, $runId, DeliveryStatus::Interrupted->value],
         );
     }
 
@@ -113,6 +152,19 @@ final readonly class DbalDeliveryRepository implements DeliveryRepository
     public function removeOfSubscriber(string $subscriberId): int
     {
         return (int) $this->connection->delete(NewsletterSchema::DELIVERIES, ['subscriber_id' => $subscriberId]);
+    }
+
+    #[Override]
+    public function purge(DateTimeImmutable $before, int $limit): int
+    {
+        // Read first: MySQL refuses a LIMIT in a subquery of IN.
+        $ids = $this->connection->fetchFirstColumn(
+            \sprintf('SELECT d.id FROM %s d LEFT JOIN %s r ON r.id = d.run_id WHERE d.created_at < ? AND (r.id IS NULL OR r.queued_at IS NOT NULL OR r.status IN (?, ?)) ORDER BY d.created_at LIMIT %d', NewsletterSchema::DELIVERIES, NewsletterSchema::SEND_RUNS, max(1, $limit)),
+            [$before->getTimestamp(), SendRunStatus::Completed->value, SendRunStatus::Cancelled->value],
+            [ParameterType::INTEGER, ParameterType::STRING, ParameterType::STRING],
+        );
+
+        return [] === $ids ? 0 : (int) $this->connection->executeStatement(\sprintf('DELETE FROM %s WHERE id IN (?)', NewsletterSchema::DELIVERIES), [$ids], [ArrayParameterType::STRING]);
     }
 
     /**

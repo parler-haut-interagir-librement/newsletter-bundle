@@ -60,9 +60,9 @@
         "doctrine/orm": "^3.8",
         "phil/automations": "^0.1@dev || ^0.2@dev",
         "phil/bench": "^0.1@dev",
-        "phil/monitoring-bundle": "^0.5@dev || ^0.6@dev",
+        "phil/monitoring-bundle": "^0.5@dev || ^0.6@dev || ^0.7@dev",
         "phil/privacy-bundle": "^0.6@dev || ^0.7@dev",
-        "phil/standard-webhooks-bundle": "^0.7@dev || ^0.8@dev",
+        "phil/standard-webhooks-bundle": "^0.9@dev",
         "phpunit/phpunit": "^13.4",
         "symfony/aha-send-mailer": "^8.2",
         "symfony/azure-mailer": "^8.2",
@@ -96,6 +96,9 @@
         "symfony/twig-bundle": "^8.2",
         "symfony/yaml": "^8.2"
     },
+    "conflict": {
+        "phil/standard-webhooks-bundle": "<0.9"
+    },
     "suggest": {
         "ext-intl": "For the labels that follow a count, ICU messages that the translator formats with it",
         "doctrine/orm": "To add the newsletter's tables to the schema the ORM generates, with NewsletterSchemaListener",
@@ -121,7 +124,7 @@
     },
     "extra": {
         "branch-alias": {
-            "dev-main": "0.10.x-dev"
+            "dev-main": "0.11.x-dev"
         }
     }
 }

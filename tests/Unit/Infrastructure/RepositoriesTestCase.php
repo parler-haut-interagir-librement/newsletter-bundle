@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Phil\NewsletterBundle\Tests\Unit\Infrastructure;
 
 use DateTimeImmutable;
+use Phil\NewsletterBundle\Application\Inactivity;
 use Phil\NewsletterBundle\Domain\Enum\CampaignStatus;
 use Phil\NewsletterBundle\Domain\Enum\ClickTracking;
 use Phil\NewsletterBundle\Domain\Enum\ConsentAct;
@@ -29,6 +30,8 @@ use Phil\NewsletterBundle\Domain\ValueObject\ConsentEvidence;
 use Phil\NewsletterBundle\Domain\ValueObject\ConsentRecord;
 use Phil\NewsletterBundle\Domain\ValueObject\Layout;
 use Phil\NewsletterBundle\Domain\ValueObject\Site;
+use Phil\NewsletterBundle\Infrastructure\Dbal\DbalConsentRepository;
+use Phil\NewsletterBundle\Infrastructure\Dbal\DbalSuppressionRepository;
 use Phil\NewsletterBundle\Infrastructure\Dbal\NewsletterSchema;
 use Phil\NewsletterBundle\Infrastructure\Dbal\Sql;
 use Phil\NewsletterBundle\Tests\Unit\Fixture\Newsletter;
@@ -210,18 +213,112 @@ abstract class RepositoriesTestCase extends TestCase
 
         $this->newsletter->deliveries->create($sent);
 
-        self::assertTrue($this->newsletter->deliveries->claim('d1'));
-        self::assertFalse($this->newsletter->deliveries->claim('d1'));
-        self::assertTrue($this->newsletter->deliveries->claim('d2'));
-        self::assertFalse($this->newsletter->deliveries->claim('d3'));
-        self::assertFalse($this->newsletter->deliveries->claim('none'));
+        self::assertTrue($this->newsletter->deliveries->claim('d1', $at));
+        self::assertFalse($this->newsletter->deliveries->claim('d1', $at));
+        self::assertTrue($this->newsletter->deliveries->claim('d2', $at));
+        self::assertFalse($this->newsletter->deliveries->claim('d3', $at));
+        self::assertFalse($this->newsletter->deliveries->claim('none', $at));
         self::assertSame(DeliveryStatus::Sending, $this->newsletter->deliveries->get('d1')?->status);
         self::assertSame(1, $this->newsletter->deliveries->get('d2')?->attempts);
         self::assertSame([DeliveryStatus::Sending->value => 2, DeliveryStatus::Sent->value => 1], $this->newsletter->deliveries->countByStatus('c1'));
 
         $this->newsletter->deliveries->save(new Delivery('d1', 's1', 'c1', null, $at));
 
-        self::assertTrue($this->newsletter->deliveries->claim('d1'));
+        self::assertTrue($this->newsletter->deliveries->claim('d1', $at));
+    }
+
+    public function testTheDeliveriesOfAStoppedWorkerAreInterruptedOnceThenQueuedAgain(): void
+    {
+        $deliveries = $this->newsletter->deliveries;
+        $at = new DateTimeImmutable('@1800000000');
+        $limit = $at->modify('+1 hour');
+        $day = $at->modify('+1 day');
+        $ids = static fn (array $closed): array => array_map(static fn (Delivery $delivery): string => $delivery->id.' '.$delivery->status->value, $closed);
+
+        foreach (['first', 'second', 'later', 'queued', 'saved', 'before-1', 'before-2'] as $i => $id) {
+            $deliveries->create(new Delivery($id, 's1', 'c1', null, $at->modify('+'.$i.' seconds'), 'r1'));
+        }
+
+        foreach (['first' => 0, 'second' => 0, 'later' => 1, 'saved' => 0, 'before-1' => 0, 'before-2' => 0] as $id => $seconds) {
+            self::assertTrue($deliveries->claim($id, $limit->modify('+'.($seconds - 1).' seconds')));
+        }
+
+        $saved = $deliveries->get('saved');
+        self::assertInstanceOf(Delivery::class, $saved);
+        $saved->sent($limit);
+
+        $deliveries->save($saved);
+        self::assertNull($this->newsletter->connection->fetchOne("SELECT claimed_at FROM phil_newsletter_delivery WHERE id = 'saved'"), 'Saving ends the claim.');
+        // Claimed before the version that keeps when.
+        $this->newsletter->connection->executeStatement("UPDATE phil_newsletter_delivery SET claimed_at = NULL WHERE id LIKE 'before-%'");
+
+        self::assertSame(['first interrupted'], $ids($deliveries->interrupt($limit, $at, 1)), 'The oldest first.');
+        self::assertSame(['second interrupted', 'before-1 interrupted'], $ids($deliveries->interrupt($limit, $at->modify('+6 seconds'), 10)));
+        self::assertSame([], $deliveries->interrupt($limit, $at, 10));
+        self::assertSame(['before-2 interrupted'], $ids($deliveries->interrupt($limit, $day, 10)));
+        self::assertSame(['interrupted' => 4, 'queued' => 1, 'sending' => 1, 'sent' => 1], $deliveries->countByStatus('c1'));
+        self::assertFalse($deliveries->claim('first', $day));
+        self::assertSame([null], $this->newsletter->connection->fetchFirstColumn("SELECT DISTINCT claimed_at FROM phil_newsletter_delivery WHERE status = 'interrupted'"));
+
+        $deliveries->create(new Delivery('other', 's1', 'c1', null, $at, 'r2'));
+        $deliveries->claim('other', $at);
+        $deliveries->interrupt($limit, $at, 1);
+        self::assertSame(0, $deliveries->requeueInterrupted('none'));
+        self::assertSame(4, $deliveries->requeueInterrupted('r1'));
+        self::assertSame(0, $deliveries->requeueInterrupted('r1'));
+        self::assertSame(['before-1', 'before-2', 'first', 'queued', 'second'], $deliveries->pendingOfRun('r1', null, 10));
+        self::assertSame('interrupted', $deliveries->get('other')?->status->value);
+    }
+
+    public function testTheOldDeliveriesArePurgedButThoseOfARunStillQueuing(): void
+    {
+        $n = $this->newsletter;
+        $before = $n->clock->now();
+        $queuing = new SendRun('queuing', 'c1', 1, $before);
+        $paused = new SendRun('paused', 'c1', 2, $before);
+        $paused->pause(PauseReason::Operator, $before);
+
+        $queued = new SendRun('queued', 'c1', 3, $before);
+        $queued->queuedAll(9, $before);
+
+        $cancelled = new SendRun('cancelled', 'c1', 4, $before);
+        $cancelled->cancel($before);
+
+        foreach ([$queuing, $paused, $queued, $cancelled] as $run) {
+            $n->runs->create($run);
+        }
+
+        foreach (['queuing', 'paused', 'queued', 'cancelled', 'gone', null] as $i => $run) {
+            $n->deliveries->create(new Delivery('of-'.($run ?? 'none'), 's1', 'c1', null, $before->modify('-'.(9 - $i).' days'), $run));
+        }
+
+        $n->deliveries->create(new Delivery('limit', 's1', 'c1', null, $before));
+
+        self::assertSame(1, $n->deliveries->purge($before, 1));
+        self::assertNull($n->deliveries->get('of-queued'), 'The oldest first.');
+        self::assertSame(3, $n->deliveries->purge($before, 10));
+        self::assertSame(['limit', 'of-paused', 'of-queuing'], $n->connection->fetchFirstColumn('SELECT id FROM phil_newsletter_delivery ORDER BY id'));
+        self::assertSame(0, $n->deliveries->purge($before, 10));
+    }
+
+    public function testTheOldClicksOfARecipientArePurgedAndTheTotalsStay(): void
+    {
+        $engagement = $this->newsletter->engagement;
+        $before = $this->newsletter->clock->now();
+        $engagement->countClick('c1', 0);
+
+        foreach (['-9 days', '-8 days', '-8 days', '-1 second', '+0 seconds'] as $i => $when) {
+            $engagement->recordRecipientClick('c1', $i, 's1', $before->modify($when));
+        }
+
+        $links = static fn (): array => array_column($engagement->recipientClicks('s1'), 'link');
+        self::assertSame(1, $engagement->purgeRecipientClicks($before, 1));
+        self::assertSame([1, 2, 3, 4], $links());
+        self::assertSame(2, $engagement->purgeRecipientClicks($before, 1), 'Those of one second go together.');
+        self::assertSame(1, $engagement->purgeRecipientClicks($before, 10));
+        self::assertSame([4], $links());
+        self::assertSame(0, $engagement->purgeRecipientClicks($before, 10));
+        self::assertSame([0 => 1], $engagement->clicks('c1'));
     }
 
     public function testTheAuthorAndTheApprovalOfACampaign(): void
@@ -624,11 +721,188 @@ abstract class RepositoriesTestCase extends TestCase
         self::assertSame('bounced', $rows[0]['reason']);
     }
 
+    public function testAnAddressSuppressedUnderAFormerKeyStaysSo(): void
+    {
+        $connection = $this->newsletter->connection;
+        $clock = $this->newsletter->clock;
+        $this->newsletter->suppressions->suppress(Site::default(), 'ada@example.com', SuppressionReason::Complained);
+        $rotated = new DbalSuppressionRepository($connection, $clock, 'the-new-key-of-sixteen-bytes', ['an-older-key-of-sixteen-bytes', Newsletter::KEY]);
+
+        self::assertFalse(new DbalSuppressionRepository($connection, $clock, 'the-new-key-of-sixteen-bytes')->isSuppressed(Site::default(), 'ada@example.com'));
+        self::assertSame(SuppressionReason::Complained, $rotated->reason(Site::default(), 'ada@example.com'));
+        self::assertFalse($rotated->isSuppressed(Site::of('shop'), 'ada@example.com'));
+
+        $rotated->suppress(Site::default(), 'ada@example.com', SuppressionReason::Bounced);
+        $rotated->suppress(Site::default(), 'bob@example.com', SuppressionReason::Bounced);
+        self::assertSame(SuppressionReason::Complained, $rotated->reason(Site::default(), 'ada@example.com'));
+        self::assertEqualsCanonicalizing(
+            [hash_hmac('sha256', "default\0ada@example.com", Newsletter::KEY), hash_hmac('sha256', "default\0bob@example.com", 'the-new-key-of-sixteen-bytes')],
+            $connection->fetchFirstColumn('SELECT email_hash FROM phil_newsletter_suppression'),
+        );
+    }
+
+    public function testAHistoryKeptUnderAFormerKeyIsFoundThenMovesWithTheNextRecord(): void
+    {
+        $connection = $this->newsletter->connection;
+        $now = $this->newsletter->clock->now();
+        $given = new ConsentRecord('l1', ConsentAct::Given, new ConsentEvidence(ConsentSource::Application), $now->modify('-2 days'));
+        $withdrawn = new ConsentRecord('l1', ConsentAct::Withdrawn, new ConsentEvidence(ConsentSource::Unsubscribe), $now->modify('-1 day'));
+
+        foreach (['ada@example.com', 'bob@example.com'] as $email) {
+            $this->newsletter->consents->add(Site::default(), $email, $given);
+        }
+
+        $rotated = new DbalConsentRepository($connection, 'the-new-key-of-sixteen-bytes', ['an-older-key-of-sixteen-bytes', Newsletter::KEY]);
+        self::assertEquals([$given], $rotated->history(Site::default(), 'ada@example.com'));
+        self::assertSame([], new DbalConsentRepository($connection, 'the-new-key-of-sixteen-bytes')->history(Site::default(), 'ada@example.com'));
+
+        $rotated->add(Site::default(), 'ada@example.com', $withdrawn);
+        self::assertEquals([$given, $withdrawn], $rotated->history(Site::default(), 'ada@example.com'));
+        self::assertSame([], $this->newsletter->consents->history(Site::default(), 'ada@example.com'));
+        self::assertEquals([$given], $this->newsletter->consents->history(Site::default(), 'bob@example.com'), 'The history of another address stays where it was.');
+
+        // Left under two keys, the consent would never be purged with the withdrawal that ends it.
+        self::assertSame(1, $rotated->purgeWithdrawnBefore($now, 10));
+        self::assertSame([], $rotated->history(Site::default(), 'ada@example.com'));
+    }
+
+    public function testTheSubscriptionsNobodyConfirmedAreReadAndRemovedOnlyWhileTheyWait(): void
+    {
+        $subscribers = $this->newsletter->subscribers;
+        $before = $this->newsletter->clock->now();
+        $save = static function (string $id, MembershipStatus $status, string $changed, ?string $sent = null) use ($subscribers, $before): Membership {
+            $membership = new Membership($id, 'l1', $status, $before->modify($changed), null === $sent ? null : $before->modify($sent));
+            $subscribers->saveMembership($membership);
+
+            return $membership;
+        };
+
+        $save('newer', MembershipStatus::Refused, '-1 second');
+        $older = $save('older', MembershipStatus::Pending, '-9 days', '-1 second');
+        $save('limit', MembershipStatus::Pending, '+0 seconds');
+        $save('sent-late', MembershipStatus::Pending, '-9 days', '+0 seconds');
+        $save('active', MembershipStatus::Active, '-9 days');
+        $save('left', MembershipStatus::Unsubscribed, '-9 days');
+
+        $ids = static fn (int $limit): array => array_map(static fn (Membership $membership): string => $membership->subscriberId, $subscribers->unconfirmed($before, $limit));
+        self::assertSame(['older', 'newer'], $ids(10));
+        self::assertSame(['older'], $ids(1));
+
+        $save('older', MembershipStatus::Active, '-1 second');
+        self::assertFalse($subscribers->removeUnconfirmed($older, $before), 'Confirmed since it was read.');
+        $save('older', MembershipStatus::Pending, '-9 days');
+        self::assertTrue($subscribers->removeUnconfirmed($older, $before));
+        self::assertNull($subscribers->membership('older', 'l1'));
+        self::assertSame(['newer'], $ids(10));
+    }
+
+    public function testTheSubscriptionsLeftAreReadAndRemovedOnlyWhileTheyStaySo(): void
+    {
+        $subscribers = $this->newsletter->subscribers;
+        $before = $this->newsletter->clock->now();
+        $save = static function (string $id, MembershipStatus $status, string $changed) use ($subscribers, $before): Membership {
+            $membership = new Membership($id, 'l1', $status, $before->modify($changed));
+            $subscribers->saveMembership($membership);
+
+            return $membership;
+        };
+
+        $save('newer', MembershipStatus::Unsubscribed, '-1 second');
+        $older = $save('older', MembershipStatus::Unsubscribed, '-9 days');
+        $save('limit', MembershipStatus::Unsubscribed, '+0 seconds');
+        $save('active', MembershipStatus::Active, '-9 days');
+        $save('pending', MembershipStatus::Pending, '-9 days');
+
+        $ids = static fn (int $limit): array => array_map(static fn (Membership $membership): string => $membership->subscriberId, $subscribers->ended($before, $limit));
+        self::assertSame(['older', 'newer'], $ids(10));
+        self::assertSame(['older'], $ids(1));
+        self::assertSame(['older'], $ids(0), 'One at least.');
+
+        $save('older', MembershipStatus::Active, '-1 second');
+        self::assertFalse($subscribers->removeEnded($older, $before), 'Subscribed again since it was read.');
+        $save('older', MembershipStatus::Unsubscribed, '-9 days');
+        self::assertTrue($subscribers->removeEnded($older, $before));
+        self::assertNull($subscribers->membership('older', 'l1'));
+        self::assertSame(['newer'], $ids(10));
+    }
+
+    public function testWhoDidNothingSinceAMomentAndMayReceiveIsInactive(): void
+    {
+        $n = $this->newsletter;
+        $now = $n->clock->now();
+        $before = $now->modify('-18 months');
+        $queued = $now->modify('-30 days');
+        $old = $before->modify('-1 second');
+        $save = static function (string $id, ?DateTimeImmutable $acted, SubscriberStatus $status = SubscriberStatus::Active, MembershipStatus $membership = MembershipStatus::Active, ?DateTimeImmutable $since = null, ?DateTimeImmutable $pausedUntil = null) use ($n, $old): void {
+            $n->subscribers->save(Subscriber::restore($id, Site::default(), $id.'@example.com', null, $status, $old, $old, $pausedUntil, 0));
+            $n->subscribers->saveMembership(new Membership($id, 'l1', $membership, $since ?? $old));
+
+            if ($acted instanceof DateTimeImmutable) {
+                $n->subscribers->recordAction($id, $acted);
+            }
+        };
+
+        $save('a-silent', $old);
+        $save('b-limit', $before);
+        $save('c-before-this-version', null);
+        $save('d-subscribed-since', null, since: $before);
+        $save('e-pause-over', $old, SubscriberStatus::Paused, pausedUntil: $now);
+        $save('f-paused', $old, SubscriberStatus::Paused, pausedUntil: $now->modify('+1 second'));
+        $save('g-bounced', $old, SubscriberStatus::Bounced);
+        $save('h-without-list', $old, membership: MembershipStatus::Pending);
+        $save('i-asked', $old);
+        $n->subscribers->markAskedToStay('i-asked', $now);
+        $save('j-queued', $old);
+        $n->deliveries->create(Inactivity::delivery('j-queued', $queued));
+        $save('k-queued-long-ago', $old);
+        $n->deliveries->create(Inactivity::delivery('k-queued-long-ago', $queued->modify('-1 second')));
+        $save('l-campaign', $old);
+        $n->deliveries->create(new Delivery('d1', 'l-campaign', 'c1', null, $now));
+        $save('m-other-list-since', null);
+        $n->subscribers->saveMembership(new Membership('m-other-list-since', 'l2', MembershipStatus::Unsubscribed, $now));
+
+        self::assertSame(['a-silent', 'c-before-this-version', 'e-pause-over', 'k-queued-long-ago', 'l-campaign', 'm-other-list-since'], $n->subscribers->inactive($before, $now, $queued, 20));
+        self::assertSame(['a-silent'], $n->subscribers->inactive($before, $now, $queued, 0), 'One at least.');
+        self::assertSame(['a-silent', 'c-before-this-version'], $n->subscribers->inactive($before, $now, $queued, 2));
+    }
+
+    public function testAnAnswerAndTheEndOfASilenceExcludeEachOther(): void
+    {
+        $subscribers = $this->newsletter->subscribers;
+        $now = $this->newsletter->clock->now();
+
+        foreach (['first' => SubscriberStatus::Active, 'second' => SubscriberStatus::Paused, 'gone' => SubscriberStatus::Unsubscribed, 'later' => SubscriberStatus::Active] as $id => $status) {
+            $subscribers->save(Subscriber::restore($id, Site::default(), $id.'@example.com', null, $status, $now, $now, $now, 0));
+            $subscribers->markAskedToStay($id, match ($id) {
+                'first' => $now->modify('-1 hour'),
+                'later' => $now,
+                default => $now->modify('-1 second'),
+            });
+        }
+
+        self::assertSame(['first', 'second'], $subscribers->unanswered($now, 10));
+        self::assertSame(['first'], $subscribers->unanswered($now, 0), 'One at least.');
+        self::assertFalse($subscribers->claimUnanswered('later', $now));
+        self::assertTrue($subscribers->claimUnanswered('first', $now));
+        self::assertFalse($subscribers->claimUnanswered('first', $now), 'Taken already.');
+
+        $subscribers->recordAction('second', $now);
+        self::assertFalse($subscribers->claimUnanswered('second', $now), 'Answered.');
+        $second = $subscribers->get('second');
+        self::assertInstanceOf(Subscriber::class, $second);
+        self::assertSame([$now->getTimestamp(), null], [$second->actedAt?->getTimestamp(), $second->stayAskedAt]);
+
+        $subscribers->save($second);
+        $subscribers->markAskedToStay('second', $now);
+        $subscribers->save($second);
+        self::assertSame($now->getTimestamp(), $subscribers->get('second')?->stayAskedAt?->getTimestamp(), 'Another change does not write over it.');
+    }
+
     public function testConsentsAreKeptInOrderUnderAKeyedHashOfTheAddress(): void
     {
         $consents = $this->newsletter->consents;
         $now = $this->newsletter->clock->now();
-        $requested = new ConsentRecord('l1', ConsentAct::Requested, new ConsentEvidence(ConsentSource::Form, 'Je veux recevoir « Nouvelles ».', '2026-12'), $now);
+        $requested = new ConsentRecord('l1', ConsentAct::Requested, new ConsentEvidence(ConsentSource::Form, 'Je veux recevoir « Nouvelles ».', '2026-12'), $now, 'Nouvelles');
         $given = new ConsentRecord('l1', ConsentAct::Given, new ConsentEvidence(ConsentSource::Confirmation), $now);
         $earlier = new ConsentRecord('l2', ConsentAct::Given, new ConsentEvidence(ConsentSource::Application, implied: ImpliedConsent::NonBusinessRelationship), $now->modify('-1 day'));
 

@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=278ce8aeb1d9a17c65d09528de06de5bddb79cd1b287f25007684569282a1960 -->
+<!-- phil-dev source-sha256=da1cf66d98aea8d6bdc2e6b69b76b9f954971d6de00d59f6450723b13cba03df -->
 # Journal des modifications
 
 [English](CHANGELOG.md)
@@ -6,6 +6,84 @@
 Tous les changements notables de `phil/newsletter-bundle` sont consignés dans ce fichier.
 
 Les mises à jour suivent les principes de [Keep a CHANGELOG](https://keepachangelog.com/).
+
+## 0.11.0-alpha - 2027-01-01
+
+### Sécurité
+
+- La preuve d'un consentement cite le texte que la page a montré. Il était refait à l'envoi du formulaire : une liste
+  renommée entre-temps laissait la preuve d'un texte que personne n'avait lu. Les pages envoient maintenant l'empreinte
+  de leur texte ; si elle diffère, elles répondent `422`, ne gardent rien et montrent le nouveau texte. La confirmation
+  nomme sa liste, et sa preuve aussi.
+- Une inscription que personne ne confirme est supprimée après 30 jours, `confirmation.expire_after`, comme une
+  inscription refusée parce que son domaine ne reçoit pas de courrier : l'adresse était gardée sans fin, et quelqu'un
+  d'autre a pu la saisir. La planification `newsletter` le fait chaque heure ; sans le Scheduler, lancez
+  `phil:newsletter:purge` chaque jour. La table des adhésions gagne un index : voir
+  [Mise à niveau depuis 0.10](doc/fr/storage.md#mise-à-niveau-depuis-010).
+- Les messages envoyés à chaque personne et ses clics sont supprimés après 13 mois, `retention.recipients` ; ils étaient
+  gardés jusqu'à l'effacement de la personne. Les totaux des liens et les comptes des exécutions restent : pour une
+  campagne plus ancienne, lisez ces comptes plutôt que `Campaigns::results()`. La même planification et la même commande
+  les suppriment ; leurs deux tables gagnent un index. Voir
+  [Combien de temps c'est gardé](doc/fr/tracking.md#combien-de-temps-cest-gardé).
+- `previous_secrets` permet de changer de secret sans rien perdre : les liens et les adresses de retour signés sous un
+  ancien secret marchent encore, les adresses supprimées le restent et les preuves de consentement se retrouvent. Un
+  nouveau secret cassait tous les liens de désinscription, et laissait écrire de nouveau à une adresse effacée qui avait
+  porté plainte. Avec `previous_links: false`, pour un secret qui a fui, les anciens liens et adresses de retour sont
+  refusés et le reste est gardé. Voir [Changer le secret](doc/fr/configuration.md#changer-le-secret).
+- Refuse `phil/standard-webhooks-bundle` avant la 0.9.0-alpha, sa dernière version de sécurité, quand il est installé ;
+  les versions d'avant ne sont plus acceptées.
+
+### Ajouté
+
+- `confirmation.link_lifetime`, sept jours par défaut, règle combien de temps le lien d'une confirmation marche, ce qui
+  peut être moins long que son inscription n'est gardée : trois jours et sept jours, par exemple.
+  `confirmation.expire_after` accepte maintenant moins de sept jours, jusqu'à cette durée.
+- `retention.ended` supprime un abonnement ce temps après que la personne a quitté la liste, et oublie son adresse quand
+  elle n'en a pas d'autre ; éteint par défaut. La preuve du consentement et les adresses supprimées restent. Voir
+  [Les listes et les abonnés](doc/fr/subscriptions.md#les-listes-et-les-abonnés).
+- `inactivity` demande à toute personne qui n'a rien fait depuis longtemps, douze mois par défaut, si elle veut rester,
+  une seule fois, puis met fin aux abonnements de celles qui n'ont pas répondu 30 jours après le départ du message ;
+  éteint par défaut. Un clic n'est pas une action. `Subscriptions::recordAction()` en garde une que le bundle ne voit
+  pas. La table des abonnés gagne deux colonnes et un index : voir
+  [Les abonnés silencieux](doc/fr/subscriptions.md#les-abonnés-silencieux) et
+  [Mise à niveau depuis 0.10](doc/fr/storage.md#mise-à-niveau-depuis-010).
+
+### Modifié
+
+- **Rupture** pour un dépôt à vous : `SubscriberRepository` déclare `unconfirmed()`, `removeUnconfirmed()`, `ended()`,
+  `removeEnded()`, `recordAction()`, `inactive()`, `markAskedToStay()`, `unanswered()` et `claimUnanswered()`. L'énum
+  `ConsentSource` gagne les cas `Expiry`, `Renewal` et `Inactivity`, et `LinkPurpose` le cas `Stay`.
+- **Rupture** pour un dépôt à vous : `DeliveryRepository` déclare `purge()`, et `EngagementRepository`
+  `purgeRecipientClicks()`.
+- **Rupture :** une copie de `subscribe.html.twig` ou de `preferences.html.twig` dans l'application doit contenir le
+  champ caché `consent`, avec `fingerprint` pour valeur : voir
+  [La preuve du consentement](doc/fr/subscriptions.md#la-preuve-du-consentement).
+- **Rupture** pour un limiteur à vous : `ConfirmationThrottle::allowsConfirmation()` prend la liste en deuxième
+  argument.
+- **Rupture** pour un dépôt à vous : `DeliveryRepository::claim()` prend l'instant en deuxième argument, et
+  `interrupt()` et `requeueInterrupted()` sont nouveaux. Un `match` sur `DeliveryStatus` a besoin du cas `Interrupted`.
+- Chaque preuve de consentement garde le nom que sa liste avait à ce moment, donné par l'export dans `list` ;
+  `list_name_now` est le nom actuel. Les preuves déjà écrites n'en ont pas. La table des preuves gagne la colonne
+  `list_name` : voir [Mise à niveau depuis 0.10](doc/fr/storage.md#mise-à-niveau-depuis-010).
+- Les dépendances de développement acceptent `phil/monitoring-bundle` 0.7, la version mineure qu'ouvre sa branche
+  principale, ainsi que 0.6.
+
+### Corrigé
+
+- Une personne qui demande deux listes de suite reçoit la confirmation de chacune : le délai entre deux confirmations
+  comptait la personne, pas la liste, et la seconde demande attendait sans courriel.
+- Un message envoyé une deuxième fois, après l'arrêt d'un *worker* avant qu'il ait noté le premier envoi, porte le même
+  `Message-ID`, pour que la boîte reconnaisse la copie. La documentation le promettait pour les confirmations, et rien
+  ne le faisait.
+- Un profil arrivé à son plafond du jour ne dépense plus la cadence du domaine destinataire, et ses messages attendent
+  tout de suite le lendemain, au lieu de redemander chaque minute.
+- Un message dont le *worker* a été arrêté pendant l'envoi est clos comme `interrupted` après une heure, avec un
+  avertissement, et son exécution se termine ; il restait `sending` pour toujours. Il ne repart pas de lui-même, car il
+  est peut-être parti : `SendRuns::sendInterrupted()` le renvoie si vous le décidez. La table des envois gagne une
+  colonne et un index : voir [Mise à niveau depuis 0.10](doc/fr/storage.md#mise-à-niveau-depuis-010).
+- Les tables de la brique sont dans le schéma que Doctrine compare : l'écouteur qui les y ajoute n'était jamais
+  enregistré, donc `doctrine:migrations:diff` n'écrivait rien pour elles, ou leur suppression une fois créées. Une
+  application qui enregistrait elle-même `NewsletterSchemaListener` retire ce service.
 
 ## 0.10.0-alpha - 2026-12-29
 
